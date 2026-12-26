@@ -186,6 +186,23 @@ class Affinity:
             self._write(data)
             return _public(data)
 
+    # ── 彻底重置：清空该角色的亲近度、轮数和来访记录 ──────────
+    def reset(self) -> dict[str, Any]:
+        """清空该角色的亲近度与互动计数，恢复到初识初始状态。"""
+        with _lock:
+            data: dict[str, Any] = {
+                "points": 0.0,
+                "turns": 0,
+                "days": [],
+                "earned_today": 0.0,
+                "earned_date": "",
+                "first_met": "",
+                "last_talked": "",
+            }
+            data["snapshot"] = self._make_snapshot(data)
+            self._write(data)
+            return _public(data)
+
     # ── 快照：每次打开新会话调一次 ────────────────────────
     def begin_session(self) -> dict[str, Any]:
         """把当前等级定格成这一场生效的值，返回实时状态。

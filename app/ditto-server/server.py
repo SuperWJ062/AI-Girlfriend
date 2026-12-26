@@ -206,6 +206,9 @@ def _dispatch_loop() -> None:
         job = _job_queue.get()
         code = job["code"]
         try:
+            with _tasks_lock:
+                if code not in _tasks:
+                    continue
             proc = _ensure_worker_started()
             _ready_event.wait(timeout=180)
             with _proc_lock:
@@ -215,7 +218,10 @@ def _dispatch_loop() -> None:
                     if code in _tasks and _tasks[code].get("status") == 1:
                         _tasks[code].update({"status": 3, "progress": 0, "result": "", "msg": "数字人引擎未就绪或已关闭"})
                 continue
-            _active_task_code = code
+            with _tasks_lock:
+                if code not in _tasks:
+                    continue
+                _active_task_code = code
             _job_done_event.clear()
             assert proc.stdin is not None
             proc.stdin.write(json.dumps({"cmd": "render", "job": job}, ensure_ascii=False) + "\n")
@@ -299,6 +305,13 @@ def submit(req: SubmitRequest) -> dict[str, Any]:
         }
     _job_queue.put(req.model_dump())
     return {"code": 10000, "data": {}, "msg": "success", "success": True}
+
+
+@app.post("/easy/cancel")
+def cancel(code: str = Query(...)) -> dict[str, Any]:
+    # Active CUDA work can complete; discard its result without tearing down the model.
+    with _tasks_lock:
+        return {"cancelled": _tasks.pop(code, None) is not None}
 
 
 @app.get("/easy/query")

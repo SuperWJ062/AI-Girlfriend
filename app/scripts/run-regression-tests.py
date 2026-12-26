@@ -49,6 +49,13 @@ check(
 
 # 2. 核心 Python 文件语法编译（含拆分后的子模块）
 py_files = [
+    ROOT / "app/scripts/benchmark-realtime.py",
+    ROOT / "app/ditto-talkinghead/inference.py",
+    ROOT / "app/ditto-talkinghead/stream_pipeline_offline.py",
+    ROOT / "app/ditto-talkinghead/core/atomic_components/writer.py",
+    ROOT / "app/speech-to-speech/src/speech_to_speech/TTS/omnivoice_handler.py",
+    ROOT / "app/speech-to-speech/src/speech_to_speech/pipeline/messages.py",
+    ROOT / "app/speech-to-speech/src/speech_to_speech/api/openai_realtime/websocket_router.py",
     ROOT / "app/ui/server.py",
     ROOT / "app/ui/affinity.py",
     ROOT / "app/ui/llm_providers.py",
@@ -73,6 +80,7 @@ check(f"Python 模块语法编译 ({len(py_files)} files)", not bad_py, "; ".joi
 
 # 3. 前端全部 JS 文件语法检查
 js_files = [
+    ROOT / "app/ui/static/studio.js",
     ROOT / "app/ui/static/providers-panel.js",
     ROOT / "app/ui/static/characters-panel.js",
     ROOT / "app/ui/static/voices-panel.js",
@@ -106,7 +114,17 @@ with tempfile.TemporaryDirectory() as td:
     for _ in range(3):
         st = af.record_turn()
     all_ok = all_ok and st["level"] == st["personaLevel"] and st["turns"] == 3
-    check("Affinity 6 档切换与实时快照同步", all_ok, "L0~L5 + record_turn 正常")
+    rst = af.reset()
+    all_ok = (
+        all_ok
+        and rst["level"] == 0
+        and rst["personaLevel"] == 0
+        and rst["points"] == 0.0
+        and rst["turns"] == 0
+        and rst["days"] == 0
+        and "刚开启对话" in af.opening_context()
+    )
+    check("Affinity 6 档切换、实时快照同步与彻底重置", all_ok, "L0~L5 + record_turn + reset 正常")
 
 # 5. DSH-Bridge 提示词拼装逻辑
 dsh_spec = importlib.util.spec_from_file_location("dsh_srv", ROOT / "app/dsh-bridge/server.py")
@@ -125,6 +143,18 @@ check("DSH split_messages 过滤附加语言指令", sp == "你是高颖" and up
 long_txt = "第一句话讲完这里停一下。第二句话也差不多这么长，刚好用来测试数字人通道超过七十二字的时候会不会在标点处干净截断。第三句话应该会被截掉不会送进数字人渲染队列里。"
 clipped = dsh_srv.spoken_text_for_mode(long_txt, "digital-human")
 check("DSH 数字人 72 字标点截断兜底", len(clipped) <= 72 and clipped.endswith("。"), f"{len(clipped)}字")
+
+voice_spec = importlib.util.spec_from_file_location(
+    "voice_prompt", ROOT / "app/speech-to-speech/src/speech_to_speech/LLM/voice_prompt.py"
+)
+voice_mod = importlib.util.module_from_spec(voice_spec)
+voice_spec.loader.exec_module(voice_mod)
+role = "阿宁\n【说话长度 · 硬性要求】\n习惯只说三个字。\n【输出格式】\n## Voice Rules\n说方言。"
+for mode in ("voice-only", "digital-human"):
+    rendered = dsh_srv.persona_for_output_mode(role + "\n" + voice_mod.VOICE_SYSTEM_PROMPT_TAIL, mode)
+    check(f"角色篇幅与自定义章节保留 {mode}", rendered.startswith(role)
+          and "Keep replies brief" not in rendered and "四到八句" not in rendered
+          and ("七十二个字符" in rendered) == (mode == "digital-human"))
 
 # 5b. DSH 按 X-Character-Id 隔离独立记忆库验证
 from fastapi.testclient import TestClient  # noqa: E402
@@ -152,10 +182,69 @@ with tempfile.TemporaryDirectory() as dsh_td:
                 facts_a == ["高颖专属记忆"] and facts_b == ["角色B专属记忆"],
                 f"A={facts_a}, B={facts_b}",
             )
+            # 按角色清空记忆：仅清 char_b，不影响 xiaoman
+            dsh_srv._stores["char_b"].record("sess-b", "旧问题", "旧回答")
+            dsh_srv.write_json(dsh_srv.char_session_path("char_b"), {"session_id": "sess-b", "event_count": 4, "history": []})
+            dsh_srv.write_json(dsh_srv.seed_path("char_b").with_name("companion-history.json"), {"source": "sess-b", "events": [{"type": "user/message"}]})
+            r_rst = dsh_client.post("/reset", headers={"X-Character-Id": "char_b"})
+            facts_a_after = [f["value"] for f in dsh_client.get("/memory", headers={"X-Character-Id": "xiaoman"}).json()["facts"]]
+            mem_b_after = dsh_client.get("/memory", headers={"X-Character-Id": "char_b"}).json()
+            sess_b_after = dsh_srv.read_json(dsh_srv.char_session_path("char_b"))
+            hist_b_after = dsh_srv.read_json(dsh_srv.seed_path("char_b").with_name("companion-history.json"))
+            check(
+                "DSH 按角色清空记忆不影响其他角色",
+                r_rst.status_code == 200
+                and facts_a_after == ["高颖专属记忆"]
+                and mem_b_after["facts"] == []
+                and mem_b_after["stats"]["total"] == 0
+                and dsh_srv.recovery_candidates(sess_b_after) == []
+                and hist_b_after.get("events") == [],
+                f"B_facts={mem_b_after['facts']}, B_turns={mem_b_after['stats']['total']}, A_kept={facts_a_after}",
+            )
     finally:
         dsh_srv._cfg = orig_cfg
         dsh_srv._stores = orig_stores
         dsh_srv._store = orig_store
+
+# 5c. 两类事实各自排序、限量，重新打开数据库后仍尊重手动修改和删除。
+with tempfile.TemporaryDirectory() as td:
+    path = Path(td) / "facts.sqlite"
+    store = MemoryStore(path, None)
+    store.save_fact("称呼", "小林", manual=True)
+    retained = []
+    for number in range(1, 101):
+        store.save_fact(f"测试{number}", "普通事实")
+        if number in (39, 40, 100):
+            retained.append(store.confirmed_facts() == ["称呼：小林"])
+    store = MemoryStore(path, None)
+    check("确认记忆不被自动事实挤出", all(retained) and store.confirmed_facts() == ["称呼：小林"])
+    store.save_fact("称呼", "阿林", manual=True)
+    store.save_fact("称呼", "过时的称呼")
+    updated = store.confirmed_facts() == ["称呼：阿林"] and "称呼" not in store.context("称呼")
+    store.delete_fact(next(row["id"] for row in store.facts() if row["key"] == "称呼"))
+    store.save_fact("称呼", "过时的称呼")
+    check("手动更正和删除不被自动提取覆盖", updated and not store.confirmed_facts() and "称呼" not in store.context("称呼"))
+    for number in range(41):
+        store.save_fact(f"确认{number}", "已确认", manual=True)
+    check("手动与自动事实各自保留最近40条",
+          store.confirmed_facts() == [f"确认{i}：已确认" for i in range(40, 0, -1)]
+          and store.context("测试").count("普通事实") == 40)
+
+    history = Path(td) / "history.json"
+    events = [
+        {"type": "user/message", "data": {"id": "test-1", "content": [{"type": "text", "text": "你好"}]}},
+        {"type": "assistant/message", "data": {"content": [{"type": "text", "text": "早上好"}]}},
+        {"type": "turn/end", "data": {"reason": {"kind": "completed"}}},
+    ]
+    history.write_text(json.dumps({"source": "session", "events": events}), encoding="utf8")
+    store.import_history(history)
+    store.import_history(history)
+    with store.connect() as db:
+        check("历史批量导入去重", tuple(db.execute("SELECT COUNT(*), SUM(extracted) FROM turns").fetchone()) == (1, 1))
+    for i in range(20):
+        store.save_fact(f"长文本{i}", "文" * 490)
+    memory_payload = json.loads(store.context("测试").split("\n", 1)[1])
+    check("长记忆按完整事实截断", 0 < len(memory_payload["facts"]) < 20)
 
 # 6. UI Server 模块化路由集成测试（全隔离临时文件）
 ui_spec = importlib.util.spec_from_file_location("ui_srv", ROOT / "app/ui/server.py")
@@ -200,9 +289,59 @@ with tempfile.TemporaryDirectory() as td:
             # 新角色默认好感度应为 0（与 xiaoman 隔离）
             new_aff = client.get("/api/affinity").json()
             client.put("/api/affinity/level", json={"level": 5})
-            r_upd = client.put(f"/api/characters/{new_id}", json={"name": "回归测试角色V2"})
+            raw = "这是一个用于自动化回归验证的测试角色提示词，长度超过二十字。"
+            r_upd = client.put(f"/api/characters/{new_id}", json={"name": "回归测试角色V2",
+                "prompt": raw + "\n【台词示例】\n你好", "profile": {"raw": raw, "examples": "你好"}})
+            edited = next(c for c in client.get("/api/characters").json()["items"] if c["id"] == new_id)
+            check("角色示例与上一版恢复数据", edited["profile"]["examples"] == "你好" and edited["previous"]["system_prompt"] == raw)
+            stale = {"messages": [{"role": "system", "content": "启动时的旧角色"},
+                                  {"role": "assistant", "content": "旧对话"},
+                                  {"role": "system", "content": "残留的第二段旧设定"},
+                                  {"role": "user", "content": "你是谁？"},
+                                  {"role": "user", "content": "Please reply to my message in zh."}]}
+            role = ui_srv.active_role_snapshot()
+            prepared = ui_srv.prepare_llm_payload(stale, {"model": "test"}, role=role)
+            messages = [dsh_srv.ChatMessage(**msg) for msg in prepared["messages"]]
+            check("切换后忽略管线旧人设和旧回复", role[0] == new_id
+                  and dsh_srv.split_messages(messages) == (edited["prompt"], "你是谁？")
+                  and "旧对话" not in str(prepared["messages"]))
             # 切回 xiaoman，验证其好感度未受新角色影响
+            # 同时在临时角色上验证 /api/reset 完整清零好感度与缓存，且不污染 xiaoman
+            ui_srv.current_affinity(new_id).record_turn()
+            ui_srv._active_scene = {"summary": "测试画面", "used_turns": 1}
+            from unittest.mock import patch as _patch, AsyncMock as _AsyncMock
+            class _FakeResetResp:
+                status_code = 200
+                is_success = True
+                content = b'{"ok": true, "session_id": "", "character": "tmp"}'
+                def json(self):
+                    return {"ok": True, "session_id": "", "character": new_id}
+            class _FakeAsyncClient:
+                def __init__(self, *a, **kw): pass
+                async def __aenter__(self): return self
+                async def __aexit__(self, *a): pass
+                async def post(self, url, headers=None):
+                    assert headers and headers.get("X-Character-Id") == new_id
+                    return _FakeResetResp()
+            r_mismatch = client.post("/api/reset", headers={"X-Character-Id": "xiaoman"})
+            with _patch.object(ui_srv.httpx, "AsyncClient", _FakeAsyncClient):
+                r_ui_rst = client.post("/api/reset", headers={"X-Character-Id": new_id})
+            rst_aff = r_ui_rst.json().get("affinity", {}) if r_ui_rst.status_code == 200 else {}
+            check(
+                "UI /api/reset 按角色清零好感度与缓存并校验角色一致",
+                r_mismatch.status_code == 409
+                and r_ui_rst.status_code == 200
+                and rst_aff.get("level") == 0
+                and rst_aff.get("turns") == 0
+                and rst_aff.get("days") == 0
+                and ui_srv._active_scene is None,
+                f"mismatch={r_mismatch.status_code}, reset_turns={rst_aff.get('turns')}",
+            )
             client.post("/api/characters/xiaoman/activate")
+            check("在途请求保持原角色，下一轮跟随新角色",
+                  ui_srv.llm_completion_target({}, char_id=role[0])[1]["X-Character-Id"] == new_id
+                  and ui_srv.prepare_llm_payload(stale, {})["messages"][0]["content"] == ui_srv.current_system_prompt()
+                  and ui_srv.active_role_snapshot()[0] == "xiaoman")
             xm_aff = client.get("/api/affinity").json()
             r_del = client.delete(f"/api/characters/{new_id}")
             check(
@@ -271,6 +410,59 @@ with tempfile.TemporaryDirectory() as td:
                 return has_t and cleared_t
 
             check("UI 浏览器刷新防误杀倒计时取消机制", asyncio.run(_test_grace()), "schedule -> cancel OK")
+
+            # Two utterances in the same clip, followed by a separately rendered clip.
+            import base64
+            from unittest.mock import patch, AsyncMock
+
+            async def _test_subtitle_clock():
+                replies = [{"type": "session.created"}, {"type": "response.created"}]
+                for sentence, samples in [("在。", 4000), ("你说吧。", 16000), ("明天见！", 16000)]:
+                    replies += [{"type": "response.output_audio.delta", "sentence_text": sentence,
+                                 "delta": base64.b64encode(bytes(samples * 2)).decode()},
+                                {"type": "response.audio.sentence_end"}]
+                replies.append({"type": "response.done"})
+                received = {}
+                done = asyncio.Event()
+                class Upstream:
+                    async def __aenter__(self): return self
+                    async def __aexit__(self, *args): pass
+                    async def send(self, raw):
+                        assert json.loads(raw)["session"]["instructions"] == ui_srv.current_system_prompt()
+                    async def recv(self):
+                        if not replies:
+                            await asyncio.Event().wait()
+                        return json.dumps(replies.pop(0))
+
+                async def receive(payload):
+                    if payload["type"] == "lipsync.done":
+                        received[payload["segment"]] = payload["cues"]
+                        if len(received) == 2:
+                            done.set()
+
+                async def render(audio, text, notify, segment, final):
+                    await notify({"type": "lipsync.done", "segment": segment})
+
+                browser = AsyncMock()
+                browser.query_params = {"client_id": "subtitle-test"}
+                browser.send_json.side_effect = receive
+                async def disconnect():
+                    await asyncio.wait_for(done.wait(), 3)
+                    raise ui_srv.WebSocketDisconnect()
+                browser.receive_json.side_effect = disconnect
+                with (
+                    patch.object(ui_srv.websockets, "connect", return_value=Upstream()),
+                    patch.object(ui_srv, "wait_for_realtime_slot", return_value=True),
+                    patch.object(ui_srv, "STREAM_SEGMENTS", True),
+                    patch.object(ui_srv, "lipsync_enabled", return_value=True),
+                    patch.object(ui_srv, "save_response_audio", return_value=td_p / "mock.wav"),
+                    patch.object(ui_srv, "render_selected_lipsync", new=render),
+                ):
+                    await ui_srv.chat_socket(browser)
+                return received == {0: [{"start": 0, "text": "在。"}, {"start": 0.25, "text": "你说吧。"}],
+                                    1: [{"start": 0, "text": "明天见！"}]}
+
+            check("字幕随实际 PCM 分段，合并短句后下一段从零开始", asyncio.run(_test_subtitle_clock()))
     finally:
         ui_srv.CHARACTERS_CONFIG_FILE = orig_chars
         ui_srv.STATE_FILE = orig_state

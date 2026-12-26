@@ -1,13 +1,23 @@
 // ── 音色克隆管理面板（从 app.js 拆分）──────────────────────────────
 let pendingVoiceFile = null;
 
+let previewAudio = null;
+let voiceVersion = 0;
+function stopVoicePreview() {
+  if (!previewAudio) return;
+  previewAudio.pause();
+  previewAudio = null;
+  document.querySelectorAll(".voice-preview").forEach(b => b.textContent = "试听");
+}
 function renderVoices(payload) {
+  stopVoicePreview();
+  const bound = payload.bound || "";
   const voices = payload?.voices || [];
   const active = payload?.active || "";
   state.voices = voices;
   state.activeVoice = active;
 
-  elements.voiceStatus.textContent = active || (voices.length ? "未选择" : "未设置");
+  elements.voiceStatus.textContent = bound ? (bound === active ? "已绑定 · " + bound : "已绑定 " + bound + " · 未生效") : (active ? "未绑定 · 暂用 " + active : "未设置");
 
   if (!voices.length) {
     const empty = document.createElement("p");
@@ -37,14 +47,33 @@ function renderVoices(payload) {
 
       row.append(dot, grow);
 
-      if (voice.name !== active) {
+      const listen = document.createElement("button");
+      listen.type = "button";
+      listen.className = "voice-preview";
+      listen.textContent = "试听";
+      listen.title = "播放参考录音";
+      listen.onclick = () => {
+        const playing = listen.textContent === "停止";
+        stopVoicePreview();
+        if (playing) return;
+        const audio = new Audio("/api/voice/preview?name=" + encodeURIComponent(voice.name));
+        previewAudio = audio;
+        listen.textContent = "停止";
+        audio.onended = () => { if (previewAudio === audio) stopVoicePreview(); };
+        audio.play().catch(() => {
+          if (previewAudio === audio) { stopVoicePreview(); showToast("参考录音播放失败"); }
+        });
+      };
+      row.append(listen);
+      if (voice.name !== bound || voice.name !== active) {
         const use = document.createElement("button");
         use.type = "button";
-        use.textContent = "启用";
+        use.textContent = "绑定";
         use.addEventListener("click", () => activateVoice(voice.name));
         row.append(use);
       }
 
+      if (voice.name === bound) return row;
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "remove";
@@ -59,8 +88,10 @@ function renderVoices(payload) {
 
 async function loadVoices() {
   try {
+    const ticket = ++voiceVersion;
     const response = await fetch("/api/voices");
-    if (response.ok) renderVoices(await response.json());
+    const data = await response.json();
+    if (response.ok && ticket === voiceVersion) renderVoices(data);
   } catch {
     /* 语音服务没起来时列表空着就行，别打扰 */
   }
@@ -68,13 +99,15 @@ async function loadVoices() {
 
 async function activateVoice(name) {
   try {
+    const ticket = ++voiceVersion;
     const response = await fetch("/api/voice", {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: { "X-Character-Id": characterStore.activeId, "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
     });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.detail || response.statusText);
+    if (ticket !== voiceVersion) return;
     renderVoices(payload);
     showToast(`已换成「${name}」，下一句就是新声音。`);
   } catch (error) {
@@ -83,13 +116,15 @@ async function activateVoice(name) {
 }
 
 async function removeVoice(name) {
-  if (!window.confirm(`删掉音色「${name}」？参考录音会一起删除。`)) return;
+  if (!window.confirm(`从共享库删掉音色「${name}」？参考录音会一起删除。`)) return;
   try {
+    const ticket = ++voiceVersion;
     const response = await fetch(`/api/voice?name=${encodeURIComponent(name)}`, {
-      method: "DELETE",
+      method: "DELETE", headers: {"X-Character-Id": characterStore.activeId},
     });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.detail || response.statusText);
+    if (ticket !== voiceVersion) return;
     renderVoices(payload);
     showToast(`「${name}」已删除。`);
   } catch (error) {
@@ -130,6 +165,8 @@ function submitVoice() {
 
   const request = new XMLHttpRequest();
   request.open("POST", query);
+  const owner = characterStore.activeId;
+  request.setRequestHeader("X-Character-Id", owner);
   request.upload.addEventListener("progress", (event) => {
     if (event.lengthComputable) {
       elements.voiceProgress.style.width = `${Math.round((event.loaded / event.total) * 90)}%`;
@@ -139,6 +176,7 @@ function submitVoice() {
     elements.saveVoice.disabled = false;
     elements.voiceProgress.style.width = "100%";
     setTimeout(() => (elements.voiceProgress.style.width = "0%"), 600);
+    if (owner !== characterStore.activeId) return;
     if (request.status >= 200 && request.status < 300) {
       renderVoices(JSON.parse(request.responseText));
       closeVoiceEditor();

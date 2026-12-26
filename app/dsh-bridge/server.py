@@ -635,38 +635,25 @@ def split_messages(messages: list[ChatMessage]) -> tuple[str, str]:
     return system, last_user
 
 
-_LENGTH_POLICY = re.compile(
-    r"\n?【说话长度 · 硬性要求】.*?(?=\n【输出格式】)",
-    re.DOTALL,
+_VOICE_RULES_BLOCK = re.compile(
+    r"\n+## Voice Rules\r?\n- Keep replies brief by default:.*?"
+    r"\r?\n- If unsure whether a tool is needed, just speak\.", re.DOTALL
 )
-_VOICE_BRIEF_RULE = (
-    "- Keep replies brief by default: usually one spoken sentence, two if needed. "
-    "Go longer only when asked."
-)
-
-
-_VOICE_RULES_BLOCK = re.compile(r"\n+## Voice Rules\b.*$", re.DOTALL)
 
 
 def persona_for_output_mode(persona: str, mode: str) -> str:
-    """移除固定篇幅规则和多余英文工具规则，再把当前播放通道的规则放在人格末尾。"""
-    stable = _LENGTH_POLICY.sub("\n", persona).replace(_VOICE_BRIEF_RULE, "")
-    stable = _VOICE_RULES_BLOCK.sub("", stable)
-    if mode == "voice-only":
-        policy = (
-            "【当前通道：纯语音，硬性规则】\n"
-            "可以把意思完整讲完，通常说四到八句、约一百二十到四百八十个中文字符；"
-            "内容简单时可以更短，用户要求详细时可以适当更长。"
-            "每句话都用句号、问号、感叹号或分号自然收尾，方便逐句合成和连续播放。"
-            "不要因为旧的人格篇幅建议把回答压成两三句，也不要为了凑长度重复。"
-        )
-    else:
-        policy = (
-            "【当前通道：数字人，硬性规则】\n"
-            "优先控制在十八到四十八个中文字符（一两句自然短口语，像真实视频通话那样一来一回），"
-            "最多不超过七十二个字符，标点也计入。"
-            "即使用户要求详细说明，也先用短句回答核心重点。"
-        )
+    """保留角色自己的篇幅和语气，只替换语音管线附加的通用工具说明。"""
+    stable = _VOICE_RULES_BLOCK.sub("", persona)
+    policy = (
+        "【通话表达】\n按角色设定和对话示例的语气、称呼、分寸和篇幅接话。"
+        "只输出说出口的台词，用自然标点，不写动作旁白。"
+        "没规定篇幅时，日常闲聊一两句就好，简单招呼可以只回几个字，需要时再展开。"
+        "接住对方刚说的具体事情，不必每轮都复述、安慰、给建议或反问。"
+        "不要杜撰双方的共同经历。当前人设决定身份、称呼和所处场景。"
+        "若旧回复与当前人设冲突，忽略旧回复中的角色、称呼和场景，不主动续演。"
+    )
+    if mode != "voice-only":
+        policy += "数字人单轮最多七十二个字符（含标点），在限额内把话说完整。"
     return stable.rstrip() + "\n\n" + policy
 
 
@@ -848,6 +835,28 @@ def reset(request: Request) -> dict:
         _run_lock.release()
 
 
+@app.post("/v1/audition")
+async def audition(req: ChatRequest, request: Request):
+    persona, line = split_messages(req.messages)
+    mode = request.headers.get("x-companion-output-mode", "digital-human")
+    base = request.headers.get("x-upstream-base-url", "").rstrip("/")
+    if not base or not line or not persona:
+        raise HTTPException(422, "缺少试聊参数")
+    async with httpx.AsyncClient(timeout=55) as client:
+        response = await client.post(base + "/chat/completions",
+            headers={"Authorization": request.headers.get("authorization", "")},
+            json={"model": req.model, "stream": False, "messages": [
+                {"role": "system", "content": persona_for_output_mode(persona, mode)},
+                {"role": "user", "content": line}]})
+    try:
+        text = response.json()["choices"][0]["message"]["content"]
+        if not isinstance(text, str) or not text.strip() or "<think>" in text:
+            raise ValueError()
+    except (TypeError, ValueError, KeyError, IndexError):
+        raise HTTPException(502, "模型未返回可用台词") from None
+    return {"reply": spoken_text_for_mode(text, mode)}
+
+
 @app.post("/v1/chat/completions")
 def chat_completions(req: ChatRequest, request: Request):
     persona, prompt = split_messages(req.messages)
@@ -899,8 +908,8 @@ def chat_completions(req: ChatRequest, request: Request):
         if rel_stage:
             envelope_dict["relationship_stage"] = rel_stage
             envelope_dict["instruction"] += (
-                " relationship_stage 是你们当前真实的亲近阶段，优先级高于默认的固定亲密程度；"
-                "请严格按该阶段要求的距离感、称呼和语气分寸来回应，但绝对不要在台词里说出阶段名、轮数或“好感度”等词。"
+                " relationship_stage 只在符合当前人设和场景时参考，不能改变角色身份或指定关系。"
+                "不要在台词里说出阶段名、轮数或“好感度”等词。"
             )
         self_app = load_self_appearance_if_needed(prompt, req.self_appearance)
         if self_app:

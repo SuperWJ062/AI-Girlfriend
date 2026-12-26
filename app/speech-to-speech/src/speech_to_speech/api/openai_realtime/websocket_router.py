@@ -40,7 +40,7 @@ from speech_to_speech.pipeline.events import (
     TranscriptionCompletedEvent,
 )
 from speech_to_speech.pipeline.log_context import pipeline_log_ctx
-from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, PIPELINE_END, AudioOutput
+from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, AUDIO_SENTENCE_DONE, PIPELINE_END, AudioOutput
 
 # aiortc (the 'webrtc' extra) is optional. Import it here, at module load,
 # rather than lazily in the calls endpoint: the av/cryptography C extensions
@@ -198,6 +198,11 @@ def _to_audio_bytes(chunk: Any) -> bytes:
     if isinstance(chunk, np.ndarray) or hasattr(chunk, "tobytes"):
         return chunk.tobytes()
     return chunk
+
+
+def _is_sentence_done(item: Any) -> bool:
+    payload = _audio_payload(item)
+    return isinstance(payload, bytes) and payload == AUDIO_SENTENCE_DONE
 
 
 def _is_audio_done(item: Any) -> bool:
@@ -837,7 +842,12 @@ def create_app(pool: list[PipelineUnit], stop_event: ThreadingEvent) -> FastAPI:
 
                     if _should_discard_audio(unit, audio_chunk):
                         continue
+                    if _is_sentence_done(audio_chunk):
+                        if transport is not None and transport.kind == "websocket" and session_id:
+                            await transport.websocket.send_json({"type": "response.audio.sentence_end"})
+                        continue
 
+                    sentence_text = getattr(audio_chunk, "sentence_text", None)
                     audio_chunk = _to_audio_bytes(audio_chunk)
 
                     audio_batch = bytearray(audio_chunk)
@@ -850,6 +860,8 @@ def create_app(pool: list[PipelineUnit], stop_event: ThreadingEvent) -> FastAPI:
                         if (
                             _is_pipeline_end(next_chunk)
                             or _is_audio_done(next_chunk)
+                            or _is_sentence_done(next_chunk)
+                            or getattr(next_chunk, "sentence_text", None)
                             or is_control_message(next_chunk, SESSION_END.kind)
                         ):
                             # Only stash if we still have a session; otherwise drop it.
@@ -872,7 +884,15 @@ def create_app(pool: list[PipelineUnit], stop_event: ThreadingEvent) -> FastAPI:
                         unit.should_listen.set()
 
                     if transport is not None and session_id:
-                        await transport.send_audio_chunk(unit.service, session_id, bytes(audio_batch))
+                        if sentence_text and isinstance(transport, WebSocketTransport):
+                            # Keep the cue on the exact delta, after any response.created event.
+                            for event in unit.service.encode_audio_chunk(session_id, bytes(audio_batch)):
+                                if event.type == "response.output_audio.delta":
+                                    await transport.websocket.send_json({**event.model_dump(), "sentence_text": sentence_text})
+                                else:
+                                    await send_ws_event(transport.websocket, event)
+                        else:
+                            await transport.send_audio_chunk(unit.service, session_id, bytes(audio_batch))
                 except Empty:
                     pass
 

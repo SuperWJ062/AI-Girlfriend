@@ -27,7 +27,8 @@ import requests
 from speech_to_speech.baseHandler import BaseHandler
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.handler_types import TTSIn, TTSOut
-from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse
+import os
+from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, AUDIO_SENTENCE_DONE, AudioOutput, EndOfResponse
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 
 logger = logging.getLogger(__name__)
@@ -37,9 +38,9 @@ PIPELINE_SR = 16000
 # 断句：中英文句末标点都算，保留标点让合成带上语气
 _SENTENCE_SPLIT = re.compile(r"(?<=[。！？；!?;])|(?<=\.\s)")
 _CLAUSE_SPLIT = re.compile(r"(?<=[，,、：:])")
-# 太短的片段单独合成会丢韵律，并回前一句；过长单句按逗号再拆
+# 太短的片段单独合成会丢韵律，并回前一句；过长单句按逗号再拆，避免单段音频过长拖慢 Ditto 首帧与段间衔接
 _MIN_SEGMENT_CHARS = 8
-_MAX_CLAUSE_CHARS = 26
+_MAX_CLAUSE_CHARS = 18
 
 
 class OmniVoiceTTSHandler(BaseHandler[TTSIn, TTSOut]):
@@ -168,8 +169,13 @@ class OmniVoiceTTSHandler(BaseHandler[TTSIn, TTSOut]):
                 if self.stop_event.is_set():
                     return
                 chunk = pcm[start : start + self.blocksize]
-                if chunk.size:
+                if chunk.size and start == 0 and "CYBER_STREAM_SEGMENTS" in os.environ:
+                    yield AudioOutput(audio=chunk, sentence_text=segment,
+                                      cancel_generation=tts_input.cancel_generation)
+                elif chunk.size:
                     yield chunk
+            if len(pcm) and os.getenv("CYBER_STREAM_SEGMENTS") == "1":
+                yield AUDIO_SENTENCE_DONE
 
     def on_session_end(self) -> None:
         pass

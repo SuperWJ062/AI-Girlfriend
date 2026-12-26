@@ -21,6 +21,23 @@ def normalize_system_prompt(value: Any, max_chars: int = 8000) -> str:
     return prompt
 
 
+def editor_profile(payload, prompt):
+    profile = payload.get("profile")
+    if not profile:
+        return {}
+    if not isinstance(profile, dict):
+        raise ValueError("角色档案格式错误。")
+    allowed = ("raw", "background", "voice", "bond", "examples", "avoid")
+    fields = {k: profile.get(k, "") for k in allowed}
+    if any(not isinstance(v, str) for v in fields.values()) or sum(map(len, fields.values())) > len(prompt):
+        raise ValueError("角色档案内容无效或过长。")
+    return fields
+
+
+def remember_version(entry):
+    entry["previous"] = {k: entry[k] for k in ("label", "system_prompt", "profile") if k in entry}
+
+
 def normalize_character_name(value: Any) -> str:
     if not isinstance(value, str):
         raise ValueError("角色名称必须是文本。")
@@ -87,6 +104,8 @@ def create_characters_router(
                     "id": str(cid),
                     "name": name,
                     "prompt": prompt,
+                    "profile": entry.get("profile", {}),
+                    "previous": entry.get("previous"),
                     "active": str(cid) == active_id,
                 }
             )
@@ -102,7 +121,10 @@ def create_characters_router(
         characters = read_json_fn(cfg_file)
         cid = active_character_id()
         character = characters.setdefault(cid, {"label": cid})
-        character["system_prompt"] = prompt
+        if character.get("system_prompt") != prompt:
+            remember_version(character)
+            character.pop("profile", None)
+            character["system_prompt"] = prompt
         write_json_fn(cfg_file, characters)
 
     router = APIRouter()
@@ -149,6 +171,7 @@ def create_characters_router(
             prompt = normalize_system_prompt(
                 payload.get("prompt"), max_chars=get_max_prompt_chars()
             )
+            profile = editor_profile(payload, prompt)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -159,6 +182,7 @@ def create_characters_router(
         characters[char_id] = {
             "label": name,
             "system_prompt": prompt,
+            "profile": profile,
         }
         write_json_fn(cfg_file, characters)
         extra: dict[str, Any] = {}
@@ -190,12 +214,17 @@ def create_characters_router(
             raise HTTPException(status_code=404, detail="找不到该角色。")
 
         try:
+            before = entry.copy()
             if "name" in payload:
                 entry["label"] = normalize_character_name(payload.get("name"))
             if "prompt" in payload:
                 entry["system_prompt"] = normalize_system_prompt(
                     payload.get("prompt"), max_chars=get_max_prompt_chars()
                 )
+                entry["profile"] = editor_profile(payload, entry["system_prompt"])
+            if entry != before:
+                remember_version(before)
+                entry["previous"] = before["previous"]
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 

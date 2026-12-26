@@ -1,4 +1,6 @@
 import threading
+import os
+import torch
 import queue
 import numpy as np
 import traceback
@@ -11,7 +13,7 @@ from core.atomic_components.motion_stitch import MotionStitch
 from core.atomic_components.warp_f3d import WarpF3D
 from core.atomic_components.decode_f3d import DecodeF3D
 from core.atomic_components.putback import PutBack
-from core.atomic_components.writer import VideoWriterByImageIO
+from core.atomic_components.writer import VideoWriterByImageIO, FragmentWriter
 from core.atomic_components.wav2feat import Wav2Feat
 from core.atomic_components.cfg import parse_cfg, print_cfg
 
@@ -38,6 +40,13 @@ class StreamSDK:
         self.motion_stitch = MotionStitch(stitch_network_cfg)
         self.warp_f3d = WarpF3D(warp_network_cfg)
         self.decode_f3d = DecodeF3D(decoder_cfg)
+        warp = self.warp_f3d.warp_net
+        decoder = self.decode_f3d.decoder
+        self.gpu_features = (
+            os.getenv("DITTO_GPU_FEATURES", "1") == "1"
+            and warp.model_type == decoder.model_type == "pytorch"
+            and warp.device == decoder.device and str(warp.device).startswith("cuda")
+        )
         self.putback = PutBack()
 
         self.wav2feat = Wav2Feat(**wav2feat_cfg)
@@ -205,7 +214,8 @@ class StreamSDK:
         # ======== Video Writer ========
         self.output_path = output_path
         self.tmp_output_path = output_path + ".tmp.mp4"
-        self.writer = VideoWriterByImageIO(self.tmp_output_path)
+        self.writer = (FragmentWriter(output_path, self.fragment_audio)
+                       if getattr(self, "fragment_audio", None) else VideoWriterByImageIO(self.tmp_output_path))
         self.writer_pbar = tqdm(desc="writer")
 
         # ======== Audio Feat Buffer ========
@@ -227,7 +237,7 @@ class StreamSDK:
         self.audio2motion_queue = queue.Queue(maxsize=QUEUE_MAX_SIZE)
         self.motion_stitch_queue = queue.Queue(maxsize=QUEUE_MAX_SIZE)
         self.warp_f3d_queue = queue.Queue(maxsize=QUEUE_MAX_SIZE)
-        self.decode_f3d_queue = queue.Queue(maxsize=QUEUE_MAX_SIZE)
+        self.decode_f3d_queue = queue.Queue(maxsize=4 if self.gpu_features else QUEUE_MAX_SIZE)
         self.putback_queue = queue.Queue(maxsize=QUEUE_MAX_SIZE)
         self.writer_queue = queue.Queue(maxsize=QUEUE_MAX_SIZE)
 
@@ -305,6 +315,11 @@ class StreamSDK:
             self.stop_event.set()
 
     def _decode_f3d_worker(self):
+        # Reuse autocast weights for the entire clip, not just one frame.
+        with torch.no_grad(), torch.autocast("cuda", enabled=self.gpu_features):
+            self._decode_frames()
+
+    def _decode_frames(self):
         while not self.stop_event.is_set():
             try:
                 item = self.decode_f3d_queue.get(timeout=1)
@@ -314,8 +329,12 @@ class StreamSDK:
                 self.putback_queue.put(None)
                 break
             frame_idx, f_3d = item
-            render_img = self.decode_f3d(f_3d)
-            self.putback_queue.put([frame_idx, render_img])
+            if self.gpu_features:
+                frames = self.decode_f3d.decoder.model(f_3d).float().cpu().numpy()
+                for idx, frame in zip(frame_idx, frames, strict=True):
+                    self.putback_queue.put([idx, frame.transpose(1, 2, 0).clip(0, 1) * 255])
+            else:
+                self.putback_queue.put([frame_idx, self.decode_f3d(f_3d)])
 
     def warp_f3d_worker(self):
         try:
@@ -325,6 +344,12 @@ class StreamSDK:
             self.stop_event.set()
 
     def _warp_f3d_worker(self):
+        with torch.no_grad(), torch.autocast("cuda", enabled=self.gpu_features):
+            self._warp_frames()
+
+    def _warp_frames(self):
+        cached_source = cached_tensor = None
+        batch = max(1, min(4, int(os.getenv("DITTO_FRAME_BATCH", "3"))))
         while not self.stop_event.is_set():
             try:
                 item = self.warp_f3d_queue.get(timeout=1)
@@ -335,7 +360,40 @@ class StreamSDK:
                 break
             frame_idx, x_s, x_d = item
             f_s = self.source_info["f_s_lst"][frame_idx]
-            f_3d = self.warp_f3d(f_s, x_s, x_d)
+            if self.gpu_features:
+                # Cache one frame only: a long video must not fill VRAM.
+                warp = self.warp_f3d.warp_net
+                if cached_source is not f_s:
+                    cached_source = f_s
+                    cached_tensor = torch.as_tensor(f_s, device=warp.device)
+                items = [item]
+                ended = False
+                if len(self.source_info["f_s_lst"]) == 1:
+                    while len(items) < batch:
+                        try:
+                            more = self.warp_f3d_queue.get(timeout=0.003)
+                        except queue.Empty:
+                            break
+                        if more is None:
+                            ended = True
+                            break
+                        items.append(more)
+                frame_idx, sources, targets = zip(*items)
+                f_3d = warp.model(cached_tensor.expand(len(items), -1, -1, -1, -1),
+                                  torch.as_tensor(np.concatenate(sources), device=warp.device),
+                                  torch.as_tensor(np.concatenate(targets), device=warp.device))
+                while not self.stop_event.is_set():
+                    try:
+                        self.decode_f3d_queue.put([frame_idx, f_3d], timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+                if ended:
+                    self.decode_f3d_queue.put(None)
+                    break
+                continue
+            else:
+                f_3d = self.warp_f3d(f_s, x_s, x_d)
             self.decode_f3d_queue.put([frame_idx, f_3d])
 
     def motion_stitch_worker(self):
@@ -531,7 +589,9 @@ class StreamSDK:
         try:
             self.writer.close()
             self.writer_pbar.close()
-        except:
+        except Exception:
+            if getattr(self, "fragment_audio", None):
+                raise
             traceback.print_exc()
 
         # Check if any worker encountered an exception

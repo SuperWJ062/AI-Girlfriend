@@ -74,7 +74,12 @@ class MemoryStore:
     def import_history(self, path: Path):
         if not path.exists():
             return
+        stat = path.stat()
+        signature = (path, stat.st_mtime_ns, stat.st_size)
+        if getattr(self, "_imported_history", None) == signature:
+            return
         history = json.loads(path.read_text(encoding='utf8'))
+        inserts = []
         pending = None
         answer = ''
         for event in history.get('events', []):
@@ -103,15 +108,15 @@ class MemoryStore:
             elif event.get('type') == 'turn/end' and pending and answer and data.get('reason', {}).get('kind') == 'completed':
                 identifier, user, created = pending
                 identifier = identifier or hashlib.sha256(f'{created}:{user}'.encode()).hexdigest()
-                with self.connect() as db:
-                    if db.execute('SELECT 1 FROM turns WHERE id=?', (identifier,)).fetchone():
-                        pending = None
-                        continue
-                self.record(history['source'], user, answer, created=created, source_id=identifier)
-                # Historical records are searchable; avoid reinterpreting old preferences as new facts.
-                with self.connect() as db:
-                    db.execute('UPDATE turns SET extracted=1 WHERE id=?', (identifier,))
+                inserts.append((identifier, history['source'], created or time.time(), user, answer))
                 pending = None
+        if inserts:
+            with self.connect() as db:
+                db.executemany(
+                    'INSERT OR IGNORE INTO turns(id,session_id,created,user,assistant,extracted) VALUES(?,?,?,?,?,1)',
+                    inserts,
+                )
+        self._imported_history = signature
 
     def facts(self):
         with self.connect() as db:
@@ -154,6 +159,7 @@ class MemoryStore:
                            (fragment, fragment))
 
     def clear(self):
+        self._imported_history = None
         with self.connect() as db:
             db.executescript('DELETE FROM facts; DELETE FROM turns; DELETE FROM metadata;')
 
@@ -185,28 +191,39 @@ class MemoryStore:
             found.append(row)
         return found
 
+    def _prompt_facts(self, *, manual: bool):
+        # 两类事实独立限量，避免大量自动提取挤掉确认过的记忆。
+        with self.connect() as db:
+            return db.execute(
+                "SELECT key, value, updated FROM facts WHERE status='active' AND manual=? "
+                "ORDER BY updated DESC, id DESC LIMIT 40", (int(manual),)
+            ).fetchall()
+
     def confirmed_facts(self) -> list[str]:
         """返回用户在记忆面板手动确认过的最高优先级既定事实。"""
         return [
             f"{row['key']}：{row['value']}"
-            for row in self.facts()[:40]
-            if row.get('manual')
+            for row in self._prompt_facts(manual=True)
         ]
 
     def context(self, query: str):
-        facts = [
-            {k: row[k] for k in ('key', 'value', 'updated')}
-            for row in self.facts()[:40]
-            if not row.get('manual')
-        ]
+        facts = [dict(row) for row in self._prompt_facts(manual=False)]
         try:
             history = [{k: row[k] for k in ('created', 'user', 'assistant')} for row in self.search(query)]
         except Exception:
             history = []  # Facts do not depend on vector inference availability.
         if not facts and not history:
             return ''
-        return ('以下是自动整理的记忆与历史片段，仅作参考，不要逐项复述。\n'
-                + json.dumps({'facts': facts, 'history': history}, ensure_ascii=False)[:6500])
+        # Remove whole records so a cut-off date or quote never becomes a false fact.
+        while True:
+            payload = json.dumps({'facts': facts, 'history': history}, ensure_ascii=False)
+            if len(payload) <= 6500:
+                break
+            if facts and (len(facts) > 4 or not history):
+                facts.pop()
+            else:
+                history.pop()
+        return '以下是自动整理的记忆与历史片段，仅作参考，不要逐项复述。\n' + payload
 
     def extract_pending(self, provider: dict):
         """Ask the selected provider for grounded facts, outside the spoken reply path."""

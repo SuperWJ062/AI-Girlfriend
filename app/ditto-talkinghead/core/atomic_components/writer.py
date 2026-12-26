@@ -1,5 +1,36 @@
 import imageio
 import os
+import subprocess
+
+
+class FragmentWriter:
+    """Mux short, independently decodable fragments as frames arrive."""
+    def __init__(self, path, audio):
+        self.path, self.audio, self.proc = path, audio, None
+
+    def __call__(self, img, fmt="rgb"):
+        if self.proc is None:
+            h, w = img.shape[:2]
+            self.proc = subprocess.Popen([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", "25", "-i", "pipe:0",
+                "-i", str(self.audio), "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-ar", "48000",
+                "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-rc", "vbr",
+                "-cq", "14", "-b:v", "0", "-bf", "0", "-g", "10", "-pix_fmt", "yuv420p",
+                "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                "-flush_packets", "1", str(self.path),
+            ], stdin=subprocess.PIPE)
+        self.proc.stdin.write((img if fmt == "rgb" else img[..., ::-1]).tobytes())
+
+    def close(self):
+        if self.proc is None:
+            raise RuntimeError("No frames produced")
+        try:
+            self.proc.stdin.close()
+        finally:
+            status = self.proc.wait()
+        if status:
+            raise RuntimeError(f"FFmpeg streaming encoder failed ({status})")
 
 
 class VideoWriterByImageIO:

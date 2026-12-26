@@ -6,6 +6,7 @@
 <title>AI GIRLFRIEND</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="stylesheet" href="styles.css" />
+<link rel="stylesheet" href="studio.css" />
 </head>
 <body>
 <!-- 胶片颗粒：整层覆盖，给纯色暗场一点呼吸感 -->
@@ -103,6 +104,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2"/><circle cx="8.5" cy="9.5" r="1.4"/><path d="M21 15.5l-5.2-5.2L6.5 19.5"/></svg>
         </button>
         <input id="messageInput" type="text" autocomplete="off" placeholder="说点什么……" />
+        <button id="interrupt" type="button" class="quiet-button" hidden>打断</button>
         <button class="send" type="submit" aria-label="发送">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12h13M12 5.5l6 6.5-6 6.5"/></svg>
         </button>
@@ -149,58 +151,37 @@
     </button>
   </header>
 
+  <nav id="studioNav" aria-label="设置分类"></nav>
   <div class="drawer-body">
-
-    <!-- 角色影像 -->
+    <!-- 角色与人格 -->
     <section class="block">
       <div class="block-head">
-        <h3>角色影像</h3>
-        <span class="block-meta" id="avatarName">未设置</span>
+        <h3>角色设定</h3>
+        <span class="block-meta" id="systemPromptStatus">已同步</span>
       </div>
-      <p class="block-note">对话时用它生成口型。支持 5~15 秒正脸视频，或直接上传单张正脸清晰照片。</p>
-      <label class="drop" for="avatarInput">
-        <input id="avatarInput" type="file" accept="video/mp4,video/quicktime,video/webm,image/jpeg,image/png,image/webp" hidden />
-        <span class="drop-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M12 16V4M7.5 8.5L12 4l4.5 4.5M4 16v3.5h16V16"/></svg>
-        </span>
-        <b>替换角色影像（视频 / 图片）</b>
-        <span class="drop-progress"><i id="uploadProgress"></i></span>
-      </label>
-    </section>
+      <div class="studio-grid">
+      <div class="cast">
+      <span class="eyebrow">角色库</span>
+      <div class="provider-list" id="characterList"></div>
 
-    <!-- 待机影像 -->
-    <section class="block">
-      <div class="block-head">
-        <h3>待机影像</h3>
-        <span class="block-meta" id="idleVideoName">未设置</span>
+      <div class="provider-add">
+        <button class="dashed-button" id="addCharacter" type="button">＋ 新建角色</button>
       </div>
-      <p class="block-note">她不说话时显示。支持循环视频或单张照片（上传角色照片时会自动同步）。</p>
-      <label class="drop compact" for="idleVideoInput">
-        <input id="idleVideoInput" type="file" accept="video/mp4,video/quicktime,video/webm,image/jpeg,image/png,image/webp" hidden />
-        <span class="drop-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M12 16V4M7.5 8.5L12 4l4.5 4.5M4 16v3.5h16V16"/></svg>
-        </span>
-        <b>替换待机影像（视频 / 图片）</b>
-        <span class="drop-progress"><i id="idleUploadProgress"></i></span>
-      </label>
-    </section>
+      </div>
 
-    <!-- 声音 -->
-    <section class="block">
+      <div class="role-tools">
+        <strong id="roleOwner"></strong>
+        <nav id="roleNav" aria-label="角色资料"></nav>
+      </div>
+      <div class="role-content" hidden>
+        <div id="roleGate" hidden><p class="block-note"></p><button type="button" class="solid-button"></button></div>
+    <section hidden data-role-section="音色" class="block">
       <div class="block-head">
-        <h3>声音</h3>
+        <h3>人物音色</h3>
         <span class="block-meta" id="voiceStatus">未设置</span>
       </div>
 
-      <label class="field">
-        <span>麦克风（和她说话用）</span>
-        <select id="micSelect">
-          <option value="">默认设备</option>
-        </select>
-      </label>
-      <p class="block-note" id="micStatus">选择你要用来说话的麦克风。第一次使用浏览器会请求授权。</p>
-
-      <p class="block-note">她的声音是从一段参考录音克隆的。传一段你想要的嗓音，三到十秒、一句完整的话、没有背景音。</p>
+      <p class="block-note">音色库由所有角色共用，绑定只影响所选角色。传一段你想要的嗓音，三到十秒、一句完整的话、没有背景音。</p>
 
       <div class="voice-list" id="voiceList"></div>
 
@@ -231,9 +212,31 @@
         <span class="drop-progress"><i id="voiceProgress"></i></span>
       </form>
     </section>
-
-    <!-- 亲近度 -->
-    <section class="block">
+    <section hidden data-role-section="记忆" class="block" id="memoryPanel">
+      <div class="block-head"><h3>人物记忆</h3><button class="quiet-button" id="refreshMemory" type="button">刷新</button></div>
+      <p class="block-note">从你明确说过的话里整理，也可以亲自修改。删除仅移出长期记忆库，原聊天记录仍保留。</p>
+      <p class="block-note" id="memorySummary" role="status">正在读取</p>
+      <div id="memoryFacts"></div>
+      <form id="memoryForm">
+        <label class="field"><span>记忆名称</span><input id="memoryKey" maxlength="80" required placeholder="例如：称呼" /></label>
+        <label class="field"><span>内容</span><input id="memoryValue" maxlength="500" required placeholder="你希望她记住的事" /></label>
+        <div class="editor-foot"><button class="quiet-button" id="cancelMemoryEdit" type="button">清空</button><button class="solid-button" type="submit">保存记忆</button></div>
+      </form>
+      <form id="memorySearchForm">
+        <label class="field"><span>找回以前聊过的事</span><input id="memoryQuery" maxlength="500" required placeholder="例如：那次让我难过的事情" /></label>
+        <button class="quiet-button" type="submit">搜索历史</button>
+      </form>
+      <div id="memoryResults" aria-live="polite"></div>
+      <div class="block-head" style="margin-top:18px">
+        <span class="block-note">打包导出角色、好感度与长期记忆（不含 API Key），方便迁移备份。</span>
+        <a class="quiet-button" id="exportBackup" href="/api/backup/export" download style="text-decoration:none">导出备份</a>
+      </div>
+      <div class="block-head" style="margin-top:12px">
+        <span class="block-note">彻底忘掉重新开始：清空当前角色的历史对话与好感度，不可恢复。</span>
+        <button class="quiet-button" id="resetMemory" type="button">重置记忆</button>
+      </div>
+    </section>
+    <section hidden data-role-section="关系" class="block">
       <div class="block-head">
         <h3>亲近度</h3>
         <span class="block-meta" id="affinitySettingMeta">初识</span>
@@ -242,39 +245,74 @@
       <div class="affinity-levels" id="affinityLevelList" role="radiogroup" aria-label="亲近度等级"></div>
       <p class="block-note affinity-level-desc" id="affinityLevelDesc"></p>
     </section>
-
-    <!-- 角色与人格 -->
-    <section class="block">
+    <section hidden data-role-section="形象" class="block">
       <div class="block-head">
-        <h3>角色与人格</h3>
-        <span class="block-meta" id="systemPromptStatus">已同步</span>
+        <h3>角色影像</h3>
+        <span class="block-meta" id="avatarName">未设置</span>
       </div>
-      <p class="block-note">每个角色保存独立的人格提示词，可自由新建、切换或编辑，启用后下一句立即生效。</p>
-
-      <div class="provider-list" id="characterList"></div>
-
-      <div class="provider-add">
-        <button class="dashed-button" id="addCharacter" type="button">＋ 新建角色</button>
+      <p class="block-note">对话时用它生成口型。支持 5~15 秒正脸视频，或直接上传单张正脸清晰照片。</p>
+      <label class="drop" for="avatarInput">
+        <input id="avatarInput" type="file" accept="video/mp4,video/quicktime,video/webm,image/jpeg,image/png,image/webp" hidden />
+        <span class="drop-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 16V4M7.5 8.5L12 4l4.5 4.5M4 16v3.5h16V16"/></svg>
+        </span>
+        <b>替换角色影像（视频 / 图片）</b>
+        <span class="drop-progress"><i id="uploadProgress"></i></span>
+      </label>
+    </section>
+    <section hidden data-role-section="形象" class="block">
+      <div class="block-head">
+        <h3>待机影像</h3>
+        <span class="block-meta" id="idleVideoName">未设置</span>
       </div>
-
+      <p class="block-note">她不说话时显示。支持循环视频或单张照片（上传角色照片时会自动同步）。</p>
+      <label class="drop compact" for="idleVideoInput">
+        <input id="idleVideoInput" type="file" accept="video/mp4,video/quicktime,video/webm,image/jpeg,image/png,image/webp" hidden />
+        <span class="drop-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 16V4M7.5 8.5L12 4l4.5 4.5M4 16v3.5h16V16"/></svg>
+        </span>
+        <b>替换待机影像（视频 / 图片）</b>
+        <span class="drop-progress"><i id="idleUploadProgress"></i></span>
+      </label>
+    </section>
+      </div>
       <div class="character-editor" id="characterEditor">
         <label class="field">
           <span id="characterEditorTitle">编辑角色</span>
           <input id="characterNameInput" type="text" autocomplete="off" maxlength="40" placeholder="角色名称，例如：高颖、苏晚" />
         </label>
         <label class="field">
-          <span>人格提示词</span>
-          <textarea id="systemPromptInput" rows="8" spellcheck="false"
+          <span>人设与说话习惯</span>
+          <textarea id="systemPromptInput" rows="9" spellcheck="false"
             placeholder="你是……&#10;说话风格：……&#10;不要使用 Markdown、列表或表情符号。"></textarea>
         </label>
-        <div class="block-foot">
+        <label class="field"><span>对话示例 · 选填</span><textarea data-trait="examples" rows="3" placeholder="我：加班到十点，泡面都泡烂了。&#10;她：你俩今天都加班了。"></textarea></label>
+        <details class="role-more"><summary>补充细节 · 选填</summary>
+        <label class="field"><span>背景与性格</span><textarea data-trait="background" rows="2" placeholder="从哪里来？遇到难题时通常怎么做？"></textarea></label>
+        <label class="field"><span>说话方式</span><textarea data-trait="voice" rows="2" placeholder="短句，偶尔冷幽默，心虚时会岔开话题"></textarea></label>
+        <label class="field"><span>关系与称呼</span><textarea data-trait="bond" rows="2" placeholder="你们怎么认识的？如何称呼彼此？"></textarea></label>
+        <label class="field"><span>避免的表达</span><textarea data-trait="avoid" rows="2" placeholder="不连续追问，不用客服式开场"></textarea></label>
+        </details>
+      </div>
+      <div class="studio-preview">
+        <span class="eyebrow">试聊</span>
+        <h4 id="auditionName">新角色</h4>
+        <label class="field"><span>你想说的话</span><textarea id="auditionLine" rows="3" maxlength="500">今天不想听道理，就想吐槽两句。</textarea></label>
+        <button class="solid-button" type="button" id="audition">用当前 API 试聊</button>
+        <p class="block-note">发送本页人设与这句台词，不带入历史，不改变记忆或亲近度。</p>
+        <div id="auditionReply" role="status">试聊结果会显示在这里。</div>
+        <details><summary>查看完整人设</summary><pre id="promptPreview"></pre></details>
+        <button class="quiet-button" type="button" id="restoreRole" disabled>载入上一版</button>
+      </div>
+      </div>
+        <div class="block-foot studio-save">
           <span class="counter" id="systemPromptCount">0 字</span>
           <div class="character-editor-actions">
             <button class="quiet-button" id="cancelNewCharacter" type="button" hidden>取消</button>
+            <button class="quiet-button" id="roleDraft" type="button">暂存草稿</button>
             <button class="solid-button" id="saveSystemPrompt" type="button">保存并启用</button>
           </div>
         </div>
-      </div>
     </section>
 
     <!-- 语言模型：多提供方 -->
@@ -333,30 +371,7 @@
       </form>
     </section>
 
-    <section class="block" id="memoryPanel">
-      <div class="block-head"><h3>关于你的记忆</h3><button class="quiet-button" id="refreshMemory" type="button">刷新</button></div>
-      <p class="block-note">从你明确说过的话里整理，也可以亲自修改。删除仅移出长期记忆库，原聊天记录仍保留。</p>
-      <p class="block-note" id="memorySummary" role="status">正在读取</p>
-      <div id="memoryFacts"></div>
-      <form id="memoryForm">
-        <label class="field"><span>记忆名称</span><input id="memoryKey" maxlength="80" required placeholder="例如：称呼" /></label>
-        <label class="field"><span>内容</span><input id="memoryValue" maxlength="500" required placeholder="你希望她记住的事" /></label>
-        <div class="editor-foot"><button class="quiet-button" id="cancelMemoryEdit" type="button">清空</button><button class="solid-button" type="submit">保存记忆</button></div>
-      </form>
-      <form id="memorySearchForm">
-        <label class="field"><span>找回以前聊过的事</span><input id="memoryQuery" maxlength="500" required placeholder="例如：那次让我难过的事情" /></label>
-        <button class="quiet-button" type="submit">搜索历史</button>
-      </form>
-      <div id="memoryResults" aria-live="polite"></div>
-      <div class="block-head" style="margin-top:18px">
-        <span class="block-note">打包导出角色、好感度与长期记忆（不含 API Key），方便迁移备份。</span>
-        <a class="quiet-button" id="exportBackup" href="/api/backup/export" download style="text-decoration:none">导出备份</a>
-      </div>
-      <div class="block-head" style="margin-top:12px">
-        <span class="block-note">彻底忘掉重新开始：清空当前角色的历史对话与好感度，不可恢复。</span>
-        <button class="quiet-button" id="resetMemory" type="button">重置记忆</button>
-      </div>
-    </section>
+
 
     <!-- 服务状态 -->
     <section class="block">
@@ -369,6 +384,17 @@
         <li><span>语音</span><b data-service-text="realtime">检查中</b></li>
         <li><span id="avatarDriverServiceLabel">口型</span><b data-service-text="avatar_driver">检查中</b></li>
       </ul>
+      <label class="field">
+        <span>麦克风（和她说话用）</span>
+        <select id="micSelect">
+          <option value="">默认设备</option>
+        </select>
+      </label>
+      <p class="block-note" id="micStatus">选择你要用来说话的麦克风。第一次使用浏览器会请求授权。</p>
+
+      <h3>最近一轮 · 累计用时</h3>
+      <pre id="turnTiming">发起一次对话后显示</pre>
+      <p class="block-note">文字从发送计时，语音从服务端断句通知到达计时。纯语音显示首包排程时间，数字人记录浏览器首帧。</p>
     </section>
 
   </div>
@@ -393,7 +419,8 @@
 <script src="characters-panel.js"></script>
 <script src="voices-panel.js"></script>
 <script src="affinity-panel.js"></script>
-<script src="app.js"></script>
-<script src="memory-panel.js"></script>
+<script src="app.js" defer></script>
+<script src="studio.js" defer></script>
+<script src="memory-panel.js" defer></script>
 </body>
 </html>

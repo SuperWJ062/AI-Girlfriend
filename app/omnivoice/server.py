@@ -54,6 +54,7 @@ app = FastAPI(title="OmniVoice sidecar")
 
 _model = None
 _model_lock = threading.Lock()
+_infer_lock = threading.Lock()
 _prompt_cache: dict[tuple[str, int, str], object] = {}
 _prompt_cache_lock = threading.Lock()
 _num_step: int = int(os.getenv("OMNIVOICE_NUM_STEP", "16"))
@@ -278,7 +279,8 @@ def tts(req: TTSRequest) -> Response:
         gen_kwargs["speed"] = float(speed)
 
     t0 = time.time()
-    generated = model.generate(**gen_kwargs)
+    with _infer_lock:
+        generated = model.generate(**gen_kwargs)
     native_sr = int(getattr(model, "sampling_rate", 24000) or 24000)
     if len(generated) > 1:
         pause = np.zeros(int(native_sr * 0.14), dtype=np.float32)

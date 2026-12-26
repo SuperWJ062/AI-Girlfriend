@@ -170,6 +170,7 @@ heygem_lock = asyncio.Lock()
 liveact_lock = asyncio.Lock()
 llm_runtime_lock = asyncio.Lock()
 rendered_jobs: dict[str, Path] = {}
+live_jobs: dict[str, Path] = {}
 local_llm_process: subprocess.Popen[bytes] | None = None
 startup_local_llm_pid = STARTUP_LOCAL_LLM_PID
 active_chat_client: Any | None = None
@@ -183,7 +184,7 @@ _shutdown_timer_task: asyncio.Task[None] | None = None
 @app.middleware("http")
 async def prevent_stale_frontend_assets(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path in {"/", "/index.html", "/app.js", "/styles.css"}:
+    if request.url.path in {"/", "/index.html"} or request.url.path.endswith((".js", ".css")):
         response.headers["Cache-Control"] = "no-store, max-age=0"
         response.headers["Pragma"] = "no-cache"
     return response
@@ -419,13 +420,28 @@ def mark_affinity_opening() -> None:
     _affinity_opening_pending = True
 
 
-def prepare_llm_payload(payload: dict[str, Any], provider: dict[str, Any]) -> dict[str, Any]:
+def active_role_snapshot() -> tuple[str, str]:
+    roles = list_characters_payload()
+    active = next((item for item in roles["items"] if item["active"]), None)
+    if not active or not active["prompt"]:
+        raise HTTPException(409, "当前角色缺少人设，请先保存角色。")
+    return active["id"], active["prompt"]
+
+
+def prepare_llm_payload(payload: dict[str, Any], provider: dict[str, Any],
+                        *, role: tuple[str, str] | None = None) -> dict[str, Any]:
     """背景独立传递，用户原话及管线附加指令保持原样。"""
     global _affinity_opening_pending
     prepared = dict(payload)
+    # The speech service can restore its launch-time instructions on reconnect.
+    # DSH maintains per-character history; only send the saved persona and user input.
+    cid, prompt = role or active_role_snapshot()
+    prepared["messages"] = [{"role": "system", "content": prompt}] + [
+        m for m in (payload.get("messages") or []) if isinstance(m, dict) and m.get("role") == "user"
+    ]
     prepared["model"] = provider.get("model", "")
     # 每轮都附带当前亲近阶段指令（走 envelope，不触发 DSH 重启），确保手动切换或自然升级立刻持续生效
-    prepared["companion_context"] = current_affinity().opening_context()
+    prepared["companion_context"] = current_affinity(cid).opening_context()
     _affinity_opening_pending = False
     if _active_scene and _active_scene.get("summary"):
         used = int(_active_scene.get("used_turns", 0))
@@ -471,7 +487,7 @@ def pipeline_warmup_response(payload: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def llm_completion_target(provider: dict[str, Any]) -> tuple[str, dict[str, str]]:
+def llm_completion_target(provider: dict[str, Any], *, char_id: str | None = None) -> tuple[str, dict[str, str]]:
     """请求一律发给本机的 DSH bridge——记忆在它那儿。
 
     用户选的上游厂商地址走请求头带过去，由 bridge 转交给 DSH；
@@ -488,7 +504,7 @@ def llm_completion_target(provider: dict[str, Any]) -> tuple[str, dict[str, str]
         # 以服务端保存的开关为准，bridge 用它选择本轮回复篇幅。
         "X-Companion-Output-Mode": "digital-human" if lipsync_enabled() else "voice-only",
         # 传递当前激活角色 ID，DSH Bridge 据此物理隔离每个角色的记忆库与会话
-        "X-Character-Id": active_character_id(),
+        "X-Character-Id": char_id or active_character_id(),
     }
     return endpoint, headers
 
@@ -499,6 +515,9 @@ def normalize_system_prompt(value: Any) -> str:
 
 async def _on_character_activated(char_id: str) -> dict[str, Any]:
     """切换角色时同步该角色绑定的音色、形象、待机视频与独立好感度。"""
+    global _active_scene, _hotwords_cache
+    _active_scene = None
+    _hotwords_cache = ("", 0.0, [])
     state = read_state()
     profiles = state.get("character_profiles")
     prof = profiles.get(char_id) if isinstance(profiles, dict) else None
@@ -584,10 +603,9 @@ def _char_profile_entry(state: dict[str, Any], char_id: str | None = None) -> di
     return {}
 
 
-def bind_character_voice(voice_name: str) -> None:
+def bind_character_voice(voice_name: str, cid: str) -> None:
     """把选定/上传的音色绑定到当前激活角色。"""
     state = read_state()
-    cid = active_character_id()
     profiles = state.setdefault("character_profiles", {})
     prof = profiles.setdefault(cid, {})
     prof["voice"] = voice_name
@@ -1280,6 +1298,35 @@ async def update_llm_provider(request: Request) -> dict[str, Any]:
     }
 
 
+@app.post("/api/role-preview")
+async def role_preview(request: Request):
+    """Single-turn audition. Never create a DSH session or update relationship data."""
+    provider = active_llm_provider()
+    if not provider or not provider.get("api_key"):
+        raise HTTPException(503, "请先配置 API 语言模型。")
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("试聊请求格式错误。")
+        prompt = normalize_system_prompt(body.get("prompt"))
+        line = body.get("line")
+        if not isinstance(line, str) or not 0 < len(line.strip()) <= 500:
+            raise ValueError("请输入 1 至 500 字的试聊台词。")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    target, headers = llm_completion_target(provider)
+    try:
+        async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+            result = await client.post(target.removesuffix("/chat/completions") + "/audition",
+                                       headers=headers, json={"model": provider["model"], "messages": [
+                                           {"role": "system", "content": prompt},
+                                           {"role": "user", "content": line.strip()}]})
+            result.raise_for_status()
+            return {"reply": result.json()["reply"]}
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(502, "试聊失败，请检查对话服务和 API 设置。") from exc
+
+
 @app.post("/api/llm/v1/chat/completions")
 async def proxy_llm_chat_completions(request: Request) -> Response:
     try:
@@ -1299,8 +1346,9 @@ async def proxy_llm_chat_completions(request: Request) -> Response:
     provider = active_llm_provider()
     if not provider or not provider.get("api_key"):
         raise HTTPException(status_code=503, detail="还没有配置语言模型：到设置里填一个提供方的 API Key。")
-    prepared = prepare_llm_payload(payload, provider)
-    target, headers = llm_completion_target(provider)
+    role = active_role_snapshot()
+    prepared = prepare_llm_payload(payload, provider, role=role)
+    target, headers = llm_completion_target(provider, char_id=role[0])
     timeout = httpx.Timeout(240.0, connect=15.0)
 
     if prepared.get("stream") is True:
@@ -1326,7 +1374,7 @@ async def proxy_llm_chat_completions(request: Request) -> Response:
                 media_type=upstream.headers.get("content-type", "application/json"),
             )
 
-        current_affinity().record_turn()
+        current_affinity(role[0]).record_turn()
 
         async def stream_body():
             try:
@@ -1352,12 +1400,19 @@ async def proxy_llm_chat_completions(request: Request) -> Response:
         ) from error
     # 只有真答上来了才记分：上游报错那次不算相处过
     if upstream.is_success:
-        current_affinity().record_turn()
+        current_affinity(role[0]).record_turn()
     return Response(
         content=upstream.content,
         status_code=upstream.status_code,
         media_type=upstream.headers.get("content-type", "application/json"),
     )
+
+
+def checked_active_role(request: Request) -> str:
+    cid = active_character_id()
+    if request.headers.get("X-Character-Id", cid) != cid:
+        raise HTTPException(409, "当前角色已更换，请刷新后再操作。")
+    return cid
 
 
 @app.api_route("/api/memory", methods=["GET"])
@@ -1377,7 +1432,7 @@ async def memory_proxy(request: Request, memory_path: str = "") -> Response:
                 content=await request.body(),
                 headers={
                     "Content-Type": "application/json",
-                    "X-Character-Id": active_character_id(),
+                    "X-Character-Id": checked_active_role(request),
                 },
             )
         return Response(response.content, status_code=response.status_code, media_type="application/json")
@@ -1386,17 +1441,34 @@ async def memory_proxy(request: Request, memory_path: str = "") -> Response:
 
 
 @app.post("/api/reset")
-async def reset_memory() -> Response:
-    """彻底重置当前角色记忆：转发到 dsh-bridge 的 /reset 并清零该角色好感度。"""
-    cid = active_character_id()
+async def reset_memory(request: Request) -> Response:
+    """彻底重置当前角色记忆：转发到 dsh-bridge 的 /reset 并清零该角色好感度与缓存。"""
+    global _active_scene, _hotwords_cache
+    cid = checked_active_role(request)
     target = DSH_BRIDGE_URL.rstrip("/").removesuffix("/v1") + "/reset"
     try:
         async with httpx.AsyncClient(timeout=60) as client:
             response = await client.post(target, headers={"X-Character-Id": cid})
         if response.is_success:
+            _active_scene = None
+            _hotwords_cache = ("", 0.0, [])
+            mark_affinity_opening()
+            aff_state: dict[str, Any] | None = None
             try:
-                current_affinity(cid).set_level(0)
+                aff_state = current_affinity(cid).reset()
             except Exception:
+                pass
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    if aff_state is not None:
+                        body["affinity"] = aff_state
+                    return Response(
+                        json.dumps(body, ensure_ascii=False),
+                        status_code=response.status_code,
+                        media_type="application/json",
+                    )
+            except ValueError:
                 pass
         return Response(response.content, status_code=response.status_code, media_type="application/json")
     except httpx.HTTPError:
@@ -1513,6 +1585,8 @@ _voices_router, _voice_helpers = create_voices_router(
     resolve_ffmpeg_fn=resolve_ffmpeg,
     ffmpeg_missing_msg=FFMPEG_MISSING,
     on_voice_selected=bind_character_voice,
+    check_role=checked_active_role,
+    get_bindings=lambda: {k: v.get("voice", "") for k, v in read_state().get("character_profiles", {}).items() if isinstance(v, dict)},
 )
 voice_entries = _voice_helpers["voice_entries"]
 omnivoice_active_voice = _voice_helpers["omnivoice_active_voice"]
@@ -1607,6 +1681,7 @@ async def upload_avatar(
         selected = normalize_avatar_driver(driver or current_avatar_driver())
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    cid = checked_active_role(request)
     original = Path(filename).name
     suffix = Path(original).suffix.lower()
     is_photo = suffix in ALLOWED_IMAGE_SUFFIXES
@@ -1659,7 +1734,6 @@ async def upload_avatar(
             target.unlink()
 
     state = read_state()
-    cid = active_character_id()
     profiles = state.setdefault("character_profiles", {})
     prof = profiles.setdefault(cid, {})
     prof_avatars = prof.setdefault("avatars", {})
@@ -1694,6 +1768,7 @@ async def upload_idle_video(
     request: Request,
     filename: str = Query(..., min_length=1, max_length=240),
 ) -> dict[str, Any]:
+    cid = checked_active_role(request)
     original = Path(filename).name
     suffix = Path(original).suffix.lower()
     is_photo = suffix in ALLOWED_IMAGE_SUFFIXES
@@ -1737,7 +1812,6 @@ async def upload_idle_video(
             target.unlink()
 
     state = read_state()
-    cid = active_character_id()
     profiles = state.setdefault("character_profiles", {})
     prof = profiles.setdefault(cid, {})
     prof["idle_video"] = {
@@ -1762,6 +1836,44 @@ async def avatar_media(filename: str) -> FileResponse:
     return FileResponse(path)
 
 
+@app.get("/media/live/{task_code}")
+async def live_media(task_code: str):
+    """Read only registered clips. Reopen between reads so Windows can archive the file."""
+    if task_code in rendered_jobs:
+        return await result_media(task_code)
+    if task_code not in live_jobs:
+        raise HTTPException(404)
+
+    async def fragments():
+        offset = 0
+        while True:
+            complete = task_code in rendered_jobs
+            path = rendered_jobs.get(task_code) or live_jobs.get(task_code)
+            if path is None:
+                return
+            try:
+                with path.open("rb") as file:
+                    file.seek(offset)
+                    block = file.read(256 * 1024)
+            except (FileNotFoundError, PermissionError):
+                fallback = rendered_jobs.get(task_code)
+                if fallback is not None and fallback != path:
+                    continue
+                if complete:
+                    return
+                await asyncio.sleep(0.025)
+                continue
+            if block:
+                offset += len(block)
+                yield block
+            elif complete:
+                return
+            else:
+                await asyncio.sleep(0.025)
+
+    return StreamingResponse(fragments(), media_type="video/mp4", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/media/result/{task_code}")
 async def result_media(task_code: str) -> FileResponse:
     path = rendered_jobs.get(task_code)
@@ -1775,9 +1887,7 @@ async def result_media(task_code: str) -> FileResponse:
 # 延迟 = 全部 TTS 时间 + 全部视频生成时间，串在一起，回复越长等得越久，
 # 输入框在这期间一直是灰的。
 #
-# 【当前未启用】曾经用它做过"边说边切"：音频流攒够一段就切出来先渲染。
-# 首句延迟确实降下来了，但段与段之间会断开，听起来像跳着说话，体验更差，
-# 所以改回整段一次性渲染。函数留着，想再试分段时把 delta 分支接回来即可。
+# 使用 OmniVoice 句末事件。旧版语音服务没有事件时才依赖间隔。
 STREAM_SEGMENTS = os.getenv("CYBER_STREAM_SEGMENTS", "0") == "1"
 SEGMENT_MIN_SECONDS = float(os.getenv("CYBER_SEGMENT_SECONDS", "3.2"))
 SEGMENT_SEARCH_SECONDS = 1.0      # 在目标长度前后这个范围里找最安静的点
@@ -1877,11 +1987,18 @@ def container_path(path: Path) -> str:
     raise ValueError(f"媒体文件不在容器挂载目录中：{path}")
 
 
-def archive_heygem_result(source: Path, task_code: str) -> Path:
+def archive_heygem_result(source: Path, task_code: str, *, keep_source: bool = False) -> Path:
     OUTPUT_VIDEO_ROOT.mkdir(parents=True, exist_ok=True)
     target = OUTPUT_VIDEO_ROOT / f"reply-{task_code}.mp4"
-    target.unlink(missing_ok=True)
-    shutil.move(str(source), str(target))
+    tmp_target = OUTPUT_VIDEO_ROOT / f".reply-{task_code}.{uuid.uuid4().hex[:8]}.tmp.mp4"
+    try:
+        shutil.copy2(str(source), str(tmp_target))
+        os.replace(tmp_target, target)
+    finally:
+        tmp_target.unlink(missing_ok=True)
+    if not keep_source:
+        with suppress(OSError):
+            source.unlink(missing_ok=True)
     cleanup_ephemeral_media()
     return target
 
@@ -2056,7 +2173,9 @@ async def render_heygem_lipsync(
             "watermark_switch": 0,
             "pn": 0,
         }
-        poll_interval = 0.12
+        live_path = TEMP_ROOT / f"{task_code}-r.mp4"
+        progressive = os.getenv("DITTO_FRAGMENT_MP4") == "1"
+        poll_interval = 0.06 if progressive else 0.12
         try:
             async with httpx.AsyncClient(timeout=30) as client:
                 if STREAM_SEGMENTS:
@@ -2104,17 +2223,18 @@ async def render_heygem_lipsync(
                     missing_checks = 0
                     data = result.get("data") or {}
                     status = data.get("status")
-                    await notify(
-                        {
-                            "type": "lipsync.progress",
-                            "segment": segment,
-                            "final": final,
-                            "engine": "heygem",
-                            "task": task_code,
-                            "progress": data.get("progress"),
+                    if (progressive and status == 1 and task_code not in live_jobs
+                            and live_path.exists() and live_path.stat().st_size > 8192):
+                        live_jobs[task_code] = live_path
+                        await notify({"type": "lipsync.done", "segment": segment, "final": final,
+                                      "engine": "heygem", "task": task_code,
+                                      "url": f"/media/live/{task_code}", "streaming": True})
+                    if task_code not in live_jobs:
+                        await notify({
+                            "type": "lipsync.progress", "segment": segment, "final": final,
+                            "engine": "heygem", "task": task_code, "progress": data.get("progress"),
                             "message": data.get("msg") or "正在生成口型",
-                        }
-                    )
+                        })
                     if status == 2:
                         output_path = resolve_heygem_result(task_code, data.get("result"))
                         if output_path is None:
@@ -2128,6 +2248,11 @@ async def render_heygem_lipsync(
 
                 if output_path is None:
                     raise TimeoutError("视频驱动渲染超过三十分钟。")
+        except asyncio.CancelledError:
+            with suppress(httpx.HTTPError):
+                async with httpx.AsyncClient(timeout=1, trust_env=False) as client:
+                    await client.post(f"{HEYGEM_URL}/easy/cancel", params={"code": task_code})
+            raise
         except (
             httpx.HTTPError,
             OSError,
@@ -2163,8 +2288,13 @@ async def render_heygem_lipsync(
             )
             return
 
-        archived_path = archive_heygem_result(output_path, task_code)
+        was_live = task_code in live_jobs
+        archived_path = archive_heygem_result(output_path, task_code, keep_source=was_live)
         rendered_jobs[task_code] = archived_path
+        if was_live:
+            with suppress(OSError):
+                output_path.unlink(missing_ok=True)
+            return
         await notify(
             {
                 "type": "lipsync.done",
@@ -2176,11 +2306,14 @@ async def render_heygem_lipsync(
             }
         )
 
-    if STREAM_SEGMENTS:
-        await _run_job()
-    else:
-        async with heygem_lock:
+    try:
+        if STREAM_SEGMENTS:
             await _run_job()
+        else:
+            async with heygem_lock:
+                await _run_job()
+    finally:
+        live_jobs.pop(task_code, None)
 
 
 async def render_liveact_lipsync(
@@ -2537,6 +2670,8 @@ async def chat_socket(client: WebSocket) -> None:
 
     send_lock = asyncio.Lock()
     render_tasks: set[asyncio.Task[None]] = set()
+    cancelled = False
+    media_turn = ""
 
     async def notify(payload: dict[str, Any]) -> None:
         async with send_lock:
@@ -2559,15 +2694,17 @@ async def chat_socket(client: WebSocket) -> None:
             max_size=2**24,
         ) as upstream:
             first = json.loads(await asyncio.wait_for(upstream.recv(), timeout=15))
+            await upstream.send(json.dumps(system_prompt_update_event(current_system_prompt()), ensure_ascii=False))
             await notify(first)
 
             async def browser_to_realtime() -> None:
+                nonlocal cancelled
                 while True:
                     message = await client.receive_json()
                     message_type = message.get("type")
                     if message_type == "system.prompt.set":
                         try:
-                            prompt = normalize_system_prompt(message.get("prompt"))
+                            prompt = normalize_system_prompt(current_system_prompt())
                         except ValueError as error:
                             await notify(
                                 {
@@ -2614,16 +2751,21 @@ async def chat_socket(client: WebSocket) -> None:
                         "response.cancel",
                     }:
                         if message_type == "response.cancel":
+                            cancelled = True
                             for task in tuple(render_tasks):
                                 task.cancel()
+                            if message.get("playback_only"):
+                                continue
                         await upstream.send(json.dumps(message))
 
             async def realtime_to_browser() -> None:
+                nonlocal cancelled, media_turn
                 response_audio = bytearray()
+                cues: list[dict[str, Any]] = []
                 transcript_parts: list[str] = []
                 segment_index = 0
                 sentence_flush_task: asyncio.Task[None] | None = None
-                # OmniVoice 按标点逐句合成后整句突发推流；句间合成间隔 > 0.28s 即代表一整句音频结束
+                # Older pipelines lack an explicit audio boundary event.
                 SENTENCE_GAP_SECONDS = 0.28
                 MIN_SENTENCE_PCM_BYTES = int(SAMPLE_RATE * 2 * 0.8)  # 至少 0.8 秒避免过短零碎段
 
@@ -2646,9 +2788,17 @@ async def chat_socket(client: WebSocket) -> None:
                     seg = segment_index if explicit_segment is None else explicit_segment
                     turn_id = uuid.uuid4().hex
                     audio_path = save_response_audio(pcm, turn_id)
+                    owner = media_turn
+                    segment_cues = cues.copy()
+                    cues.clear()
+                    async def publish(payload):
+                        if not cancelled and owner == media_turn:
+                            if payload.get("type") == "lipsync.done":
+                                payload = {**payload, "cues": segment_cues}
+                            await notify({**payload, "media_turn": owner})
                     task = asyncio.create_task(
                         render_selected_lipsync(
-                            audio_path, text, notify,
+                            audio_path, text, publish,
                             segment=seg, final=final,
                         )
                     )
@@ -2662,7 +2812,7 @@ async def chat_socket(client: WebSocket) -> None:
 
                     async def _flush_after_gap() -> None:
                         await asyncio.sleep(SENTENCE_GAP_SECONDS)
-                        if len(response_audio) >= MIN_SENTENCE_PCM_BYTES:
+                        if not cancelled and len(response_audio) >= MIN_SENTENCE_PCM_BYTES:
                             chunk = bytes(response_audio)
                             response_audio.clear()
                             dispatch_segment(chunk, "", final=False)
@@ -2673,15 +2823,45 @@ async def chat_socket(client: WebSocket) -> None:
                     event = json.loads(await upstream.recv())
                     event_type = event.get("type", "")
                     if event_type == "response.created":
+                        cancelled = False
+                        media_turn = uuid.uuid4().hex
+                        event["media_turn"] = media_turn
+                        for task in tuple(render_tasks):
+                            task.cancel()
                         cancel_sentence_flush()
                         response_audio.clear()
+                        cues.clear()
                         transcript_parts.clear()
                         segment_index = 0
+                    elif cancelled and event_type.startswith("response."):
+                        cancel_sentence_flush()
+                        response_audio.clear()
+                        continue
+                    elif event_type == "response.done" and (event.get("response") or {}).get("status") == "cancelled":
+                        cancel_sentence_flush()
+                        response_audio.clear()
+                        cues.clear()
+                        transcript_parts.clear()
+                        segment_index = 0
+                        for task in tuple(render_tasks):
+                            task.cancel()
+                        await notify(event)
+                        await notify({"type": "lipsync.cancelled", "media_turn": media_turn})
+                        continue
+                    elif event_type == "response.audio.sentence_end":
+                        cancel_sentence_flush()
+                        if STREAM_SEGMENTS and lipsync_enabled() and len(response_audio) >= MIN_SENTENCE_PCM_BYTES:
+                            dispatch_segment(bytes(response_audio), "", final=False)
+                            response_audio.clear()
+                        continue
                     elif event_type in ("response.output_audio.delta", "response.audio.delta"):
                         delta = event.get("delta", "")
-                        if delta:
+                        if delta and lipsync_enabled():
+                            sentence = event.get("sentence_text")
+                            if sentence:
+                                cues.append({"start": len(response_audio) / (2 * SAMPLE_RATE), "text": sentence})
                             response_audio.extend(base64.b64decode(delta))
-                            if STREAM_SEGMENTS and lipsync_enabled():
+                            if STREAM_SEGMENTS and not cues:
                                 schedule_sentence_flush()
                     elif event_type in (
                         "response.output_audio_transcript.done",
@@ -2695,6 +2875,10 @@ async def chat_socket(client: WebSocket) -> None:
 
                     if event_type == "response.done":
                         cancel_sentence_flush()
+                    if event_type == "response.done" and not lipsync_enabled():
+                        response_audio.clear()
+                        cues.clear()
+                        continue
                     if event_type == "response.done" and response_audio:
                         seg = segment_index if STREAM_SEGMENTS else 0
                         dispatch_segment(
@@ -2711,6 +2895,7 @@ async def chat_socket(client: WebSocket) -> None:
                         await notify(
                             {
                                 "type": "lipsync.turn_end",
+                                "media_turn": media_turn,
                                 "last_segment": segment_index - 1,
                             }
                         )

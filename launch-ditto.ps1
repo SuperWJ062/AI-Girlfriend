@@ -202,6 +202,14 @@ try {
     Write-Host ""
     Write-Host "=== 3/5  Ditto 数字人引擎 (:$DittoPort) ===" -ForegroundColor Cyan
     $env:PYTHONPATH = "$dittoOverlay;$sitePackages;$dittoSrc"
+    # Probe the bundled encoder before selecting low-latency fragmented MP4.
+    if (-not $env:DITTO_FRAGMENT_MP4) {
+        $env:DITTO_FRAGMENT_MP4 = "0"
+        try {
+            & (Join-Path $ffmpegHome "ffmpeg.exe") -v quiet -f lavfi -i "color=s=256x256" -frames:v 1 -c:v h264_nvenc -preset p4 -tune ll -f null -
+            if ($LASTEXITCODE -eq 0) { $env:DITTO_FRAGMENT_MP4 = "1" }
+        } catch { Write-Warning "NVENC probe failed. Using regular MP4." }
+    }
     $dittoProc = Start-Process -FilePath $python `
         -ArgumentList @((Join-Path $appRoot "ditto-server\server.py"), "--port", [string]$DittoPort) `
         -WorkingDirectory (Join-Path $appRoot "ditto-server") `
@@ -272,7 +280,7 @@ try {
     $env:CYBER_HEYGEM_PORT     = [string]$DittoPort
     $env:CYBER_REALTIME_URL    = "ws://127.0.0.1:$RealtimePort/v1/realtime"
     $env:CYBER_REALTIME_PORT   = [string]$RealtimePort
-    $env:CYBER_STREAM_SEGMENTS          = "0"
+    if (-not $env:CYBER_STREAM_SEGMENTS) { $env:CYBER_STREAM_SEGMENTS = "1" }
     $env:CYBER_SEGMENT_SECONDS          = "3.2"
     $env:CYBER_SHUTDOWN_ON_CLOSE        = if ($KeepConsole) { "0" } else { "1" }
     $env:AI_GIRLFRIEND_ASR_CORRECT      = "1"

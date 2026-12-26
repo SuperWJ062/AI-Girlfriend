@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+from fastapi.responses import FileResponse
 from fastapi import APIRouter, HTTPException, Query, Request
 
 MAX_VOICE_AUDIO_BYTES = 30 * 1024 * 1024
@@ -39,7 +40,9 @@ def create_voices_router(
     get_omnivoice_url: Callable[[], str],
     resolve_ffmpeg_fn: Callable[[], str | None],
     ffmpeg_missing_msg: str,
-    on_voice_selected: Callable[[str], None] | None = None,
+    on_voice_selected: Callable[[str, str], None],
+    check_role: Callable[[Request], str],
+    get_bindings: Callable[[], dict[str, str]],
 ) -> tuple[APIRouter, dict[str, Callable[..., Any]]]:
     def voice_entries() -> list[dict[str, Any]]:
         """扫 voices/ 下所有带参考音频的目录。没有音频的目录不算数。"""
@@ -126,8 +129,18 @@ def create_voices_router(
     router = APIRouter()
 
     @router.get("/api/voices")
-    async def get_voices() -> dict[str, Any]:
-        return {"voices": voice_entries(), "active": await omnivoice_active_voice()}
+    async def get_voices(request: Request) -> dict[str, Any]:
+        cid = check_role(request)
+        return {"voices": voice_entries(), "active": await omnivoice_active_voice(), "bound": get_bindings().get(cid, "")}
+
+    @router.get("/api/voice/preview")
+    async def preview_voice(name: str) -> FileResponse:
+        if any(entry["name"] == name for entry in voice_entries()):
+            folder = get_voices_root() / name
+            for audio in sorted(folder.iterdir()):
+                if audio.is_file() and audio.suffix.lower() in ALLOWED_VOICE_SUFFIXES and audio.resolve().is_relative_to(get_voices_root().resolve()):
+                    return FileResponse(audio, headers={"Cache-Control": "no-store"})
+        raise HTTPException(404, "参考音频不存在。")
 
     @router.post("/api/voice")
     async def upload_voice(
@@ -172,6 +185,13 @@ def create_voices_router(
                 converted.unlink(missing_ok=True)
                 raise HTTPException(status_code=422, detail=str(error)) from error
 
+            try:
+                cid = check_role(request)
+                if any(owner != cid and bound == voice_name for owner, bound in get_bindings().items()):
+                    raise HTTPException(409, "其他角色正在使用这个音色，请换个名称。")
+            except HTTPException:
+                converted.unlink(missing_ok=True)
+                raise
             for old in folder.iterdir():
                 if old.suffix.lower() in ALLOWED_VOICE_SUFFIXES and old != converted:
                     old.unlink(missing_ok=True)
@@ -180,10 +200,10 @@ def create_voices_router(
         finally:
             staging.unlink(missing_ok=True)
 
+        cid = check_role(request)
         await omnivoice_set_voice(voice_name)
-        if on_voice_selected is not None:
-            on_voice_selected(voice_name)
-        return {"ok": True, "voices": voice_entries(), "active": voice_name}
+        on_voice_selected(voice_name, cid)
+        return {"ok": True, "voices": voice_entries(), "active": voice_name, "bound": voice_name}
 
     @router.put("/api/voice")
     async def activate_voice(request: Request) -> dict[str, Any]:
@@ -197,17 +217,20 @@ def create_voices_router(
             raise HTTPException(status_code=422, detail=str(error)) from error
         if not (get_voices_root() / voice_name).is_dir():
             raise HTTPException(status_code=404, detail=f"没有叫「{voice_name}」的音色。")
+        cid = check_role(request)
         await omnivoice_set_voice(voice_name)
-        if on_voice_selected is not None:
-            on_voice_selected(voice_name)
-        return {"ok": True, "voices": voice_entries(), "active": voice_name}
+        on_voice_selected(voice_name, cid)
+        return {"ok": True, "voices": voice_entries(), "active": voice_name, "bound": voice_name}
 
     @router.delete("/api/voice")
-    async def delete_voice(name: str = Query(..., min_length=1, max_length=40)) -> dict[str, Any]:
+    async def delete_voice(request: Request, name: str = Query(..., min_length=1, max_length=40)) -> dict[str, Any]:
         try:
             voice_name = normalize_voice_name(name)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        cid = check_role(request)
+        if voice_name in get_bindings().values():
+            raise HTTPException(409, "仍有角色绑定这个音色，请先为其更换音色。")
         folder = get_voices_root() / voice_name
         if not folder.is_dir():
             raise HTTPException(status_code=404, detail=f"没有叫「{voice_name}」的音色。")
@@ -219,7 +242,7 @@ def create_voices_router(
         if active == voice_name or not active:
             await omnivoice_set_voice(remaining[0]["name"])
             active = remaining[0]["name"]
-        return {"ok": True, "voices": remaining, "active": active}
+        return {"ok": True, "voices": remaining, "active": active, "bound": get_bindings().get(cid, "")}
 
     helpers = {
         "voice_entries": voice_entries,

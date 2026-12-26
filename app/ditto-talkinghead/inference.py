@@ -1,4 +1,5 @@
 import librosa
+import soundfile as sf
 import math
 import os
 import numpy as np
@@ -31,9 +32,16 @@ def run(SDK: StreamSDK, audio_path: str, source_path: str, output_path: str, mor
     setup_kwargs = more_kwargs.get("setup_kwargs", {})
     run_kwargs = more_kwargs.get("run_kwargs", {})
 
+    SDK.fragment_audio = audio_path if os.getenv("DITTO_FRAGMENT_MP4") == "1" else None
     SDK.setup(source_path, output_path, **setup_kwargs)
 
-    audio, sr = librosa.core.load(audio_path, sr=16000)
+    # The pipeline already produces mono 16 kHz PCM. Skip librosa's first-use JIT.
+    if str(audio_path).lower().endswith(".wav") and sf.info(audio_path).samplerate == 16000:
+        audio, sr = sf.read(audio_path, dtype="float32")
+        if audio.ndim == 2:
+            audio = audio.mean(axis=1)
+    else:
+        audio, sr = librosa.core.load(audio_path, sr=16000)
     num_f = math.ceil(len(audio) / 16000 * 25)
 
     fade_in = run_kwargs.get("fade_in", -1)
@@ -55,6 +63,8 @@ def run(SDK: StreamSDK, audio_path: str, source_path: str, output_path: str, mor
         aud_feat = SDK.wav2feat.wav2feat(audio)
         SDK.audio2motion_queue.put(aud_feat)
     SDK.close()
+    if SDK.fragment_audio:
+        return
 
     cmd = f'ffmpeg -loglevel error -y -i "{SDK.tmp_output_path}" -i "{audio_path}" -map 0:v -map 1:a -c:v copy -c:a aac -movflags +faststart "{output_path}"'
     print(cmd)

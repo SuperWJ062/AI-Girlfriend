@@ -173,6 +173,7 @@ class PcmStreamPlayer {
     this.segmentStartOffsets = [];
     this.turnBuffers = [];
     this.sources = new Set();
+    this.cues = [];
   }
 
   async activate() {
@@ -196,6 +197,7 @@ class PcmStreamPlayer {
 
   resetTurn() {
     this.stop();
+    this.cues = [];
     this.turnBuffers = [];
     this.segmentStartOffsets = [];
     this.lastEnqueueWall = 0;
@@ -205,8 +207,10 @@ class PcmStreamPlayer {
     return this.turnBuffers.length > 0;
   }
 
-  async enqueue(base64Pcm) {
+  async enqueue(base64Pcm, sentenceText) {
+    const generation = this.generation;
     await this.activate();
+    if (generation !== this.generation) return;
     const bytes = Uint8Array.from(atob(base64Pcm), (character) => character.charCodeAt(0));
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const sampleCount = Math.floor(bytes.byteLength / 2);
@@ -220,11 +224,15 @@ class PcmStreamPlayer {
     const nowWall = performance.now();
     const startAt = Math.max(this.context.currentTime + 0.025, this.cursor);
     if (this.turnStartAt === null) {
+      markTiming("首声排程");
       this.turnStartAt = startAt;
       this.segmentStartOffsets = [0];
-    } else if (nowWall - this.lastEnqueueWall > 260) {
-      // OmniVoice 逐句突发推流：块间间隔 > 260ms 即为下一句的精确音频起始偏移
+    } else if (!this.cues.length && nowWall - this.lastEnqueueWall > 260) {
+      // Legacy audio without explicit text boundaries.
       this.segmentStartOffsets.push(Math.max(0, startAt - this.turnStartAt));
+    }
+    if (sentenceText) {
+      this.cues.push({start: startAt - this.turnStartAt, buffer: this.turnBuffers.length, text: sentenceText});
     }
     this.lastEnqueueWall = nowWall;
 
@@ -235,7 +243,11 @@ class PcmStreamPlayer {
     this.cursor = startAt + buffer.duration;
     this.turnBuffers.push(buffer);
     this.sources.add(source);
-    source.addEventListener("ended", () => this.sources.delete(source), { once: true });
+    source.addEventListener("ended", () => {
+      this.sources.delete(source);
+      if (!state.lipsyncEnabled && !this.sources.size && !state.responseOpen)
+        $("#interrupt").hidden = true;
+    }, { once: true });
   }
 
   async replay() {
@@ -245,7 +257,9 @@ class PcmStreamPlayer {
     const baseStart = this.context.currentTime + 0.03;
     this.turnStartAt = baseStart;
     let cursor = baseStart;
-    for (const buffer of this.turnBuffers) {
+    let cueIndex = 0;
+    for (const [index, buffer] of this.turnBuffers.entries()) {
+      if (this.cues[cueIndex]?.buffer === index) this.cues[cueIndex++].start = cursor - baseStart;
       const source = this.context.createBufferSource();
       source.buffer = buffer;
       source.connect(this.gainNode || this.context.destination);
@@ -272,7 +286,7 @@ class PcmStreamPlayer {
     const now = this.context.currentTime;
     const total = Math.max(0.05, this.cursor - this.turnStartAt);
     const played = Math.max(0, now - this.turnStartAt);
-    const started = now >= this.turnStartAt - 0.03;
+    const started = now >= this.turnStartAt;
     const finished = this.sources.size === 0 && now >= this.cursor - 0.02;
     return {
       hasAudio: true,
@@ -285,6 +299,7 @@ class PcmStreamPlayer {
   }
 
   stop() {
+    this.generation = (this.generation || 0) + 1;
     for (const source of this.sources) {
       try {
         source.stop();
@@ -634,12 +649,17 @@ function updateAvatarDriverMode() {
 
 
 function openSettings() {
+  elements.settingsScrim.hidden = false;
+  elements.settingsScrim.classList.add("show");
   elements.settingsPanel.classList.add("open");
   elements.settingsScrim.classList.add("open");
   elements.settingsPanel.setAttribute("aria-hidden", "false");
 }
 
 function closeSettings() {
+  stopVoicePreview();
+  elements.settingsScrim.hidden = true;
+  elements.settingsScrim.classList.remove("show");
   elements.settingsPanel.classList.remove("open");
   elements.settingsScrim.classList.remove("open");
   elements.settingsPanel.setAttribute("aria-hidden", "true");
@@ -647,6 +667,7 @@ function closeSettings() {
 
 function setBusy(busy) {
   state.busy = Boolean(busy);
+  $("#interrupt").hidden = !busy && !audioPlayer.sources.size && !(state.lipsyncEnabled && segmentState.turnActive);
   // 输入框始终可打字：她回应期间也能先把下一句写好，
   // 真正提交时再由 submitText 拦下来提示「等她说完」。
   elements.messageInput.disabled = false;
@@ -654,7 +675,7 @@ function setBusy(busy) {
   elements.voiceButton.disabled = state.busy || state.socket?.readyState !== WebSocket.OPEN;
   elements.composer.classList.toggle("busy", state.busy);
   elements.composerHint.textContent = state.busy
-    ? "她还在说……你随时可以打字，等她说完再按 Enter"
+    ? "可随时打断，或先写好下一句"
     : "Enter 发送 · Shift + Enter 换行";
 }
 
@@ -673,7 +694,7 @@ function sendSocket(payload) {
 }
 
 function updateSystemPromptCount() {
-  const count = elements.systemPromptInput.value.length;
+  const count = readRole().prompt.length;
   elements.systemPromptCount.textContent = `${count} / 16000`;
 }
 
@@ -775,8 +796,52 @@ function ensureResponseOpen(event) {
   beginAssistantTurn();
 }
 
+let interrupted = false;
+let timingStart = null;
+const timingSteps = new Map();
+function startTiming(label) {
+  timingStart = performance.now();
+  timingSteps.clear();
+  markTiming(label);
+}
+function markTiming(step) {
+  if (timingStart === null || timingSteps.has(step)) return;
+  timingSteps.set(step, Math.round(performance.now() - timingStart));
+  $("#turnTiming").textContent = [...timingSteps].map(([label, ms]) => label + "  " + ms + " ms").join("\n");
+}
+function stopReply(notifyServer) {
+  interrupted = true;
+  if (notifyServer) sendSocket({type:"response.cancel", playback_only: !state.responseOpen});
+  state.responseOpen = false;
+  state.mediaTurn = null;
+  clearSegmentQueue();
+  audioPlayer.resetTurn();
+  stopPureAudioSubtitleSync();
+  restoreIdleAvatar();
+  elements.stageFrame.classList.remove("is-rendering");
+  elements.replayButton.classList.add("hidden");
+  setBusy(false);
+  setPresence("在线", "listen");
+  maybeResumeHandsFree();
+  elements.messageInput.focus();
+}
+$("#interrupt").addEventListener("click", () => stopReply(true));
+
 async function handleRealtimeEvent(event) {
   const type = event.type || "";
+  if (type === "input_audio_buffer.speech_stopped") startTiming("断句完成");
+  if (type === "conversation.item.input_audio_transcription.completed") markTiming("转写返回");
+  if (type === "response.created") {
+    interrupted = false;
+    state.mediaTurn = event.media_turn || null;
+    markTiming("开始回应");
+  }
+  if (interrupted && /^(response|lipsync|heygem)\./.test(type)) return;
+  if (event.media_turn && event.media_turn !== state.mediaTurn) return;
+  if (type === "lipsync.cancelled") {
+    stopReply(false);
+    return;
+  }
 
   if (type === "session.created") {
     setPresence("在线", "listen");
@@ -816,13 +881,14 @@ async function handleRealtimeEvent(event) {
   }
 
   if (type === "response.output_audio.delta" || type === "response.audio.delta") {
+    markTiming("首包音频");
     markVoiceTurnAnswered();
     ensureResponseOpen(event);
     setPresence(state.lipsyncEnabled ? "她正在想怎么回复你" : "正在说话", state.lipsyncEnabled ? "think" : "voice");
     // 开着数字人时声音跟着成片走，这里不放，否则会和视频里的声音重叠；
     // 关掉数字人（纯对话）就得靠这条流直接发声。
     if (!state.lipsyncEnabled && event.delta) {
-      audioPlayer.enqueue(event.delta).then(() => startPureAudioSubtitleSync()).catch(() => {});
+      audioPlayer.enqueue(event.delta, event.sentence_text).then(() => startPureAudioSubtitleSync()).catch(() => {});
     }
     return;
   }
@@ -868,6 +934,7 @@ async function handleRealtimeEvent(event) {
   }
 
   if (type === "lipsync.queued" || type === "heygem.queued") {
+    markTiming("渲染排队");
     if (!segmentState.turnActive) beginSegmentTurn();
     setPresence("她正在想怎么回复你", "think");
     elements.stageFrame.classList.add("is-rendering");
@@ -892,24 +959,20 @@ async function handleRealtimeEvent(event) {
   }
 
   if (type === "lipsync.done" || type === "heygem.done") {
+    markTiming("首段视频就绪");
     // 服务端按标点逐句切段渲染：每段带 segment 序号和 final 标记。
     // 双缓冲播放器按序预加载并无缝衔接，整轮所有段播完前绝不闪回原始视频。
     const url = `${event.url}?v=${Date.now()}`;
     const segIdx = Number.isInteger(event.segment) ? event.segment : null;
     const isFinal = event.final !== false;
     state.latestResultUrl = url;
-    enqueueSegment(url, segIdx, isFinal);
+    enqueueSegment(url, segIdx, isFinal, event.cues);
 
     elements.stageFrame.classList.remove("is-rendering");
     elements.avatarVideo.classList.remove("rendering");
     elements.replayButton.classList.remove("hidden");
 
-    if (isFinal) {
-      setPresence("正在说话", "voice");
-      setBusy(false);
-      refreshStatus();
-      maybeResumeHandsFree();
-    }
+    if (isFinal) refreshStatus();
     return;
   }
 
@@ -959,6 +1022,7 @@ const segmentState = {
   finalSegmentIndex: null,
   readyMap: new Map(), // segmentIndex -> { url, final }
   lastTurnUrls: [],
+  lastTurnCues: [],
   lastTurnSentences: [],
   subtitleCleanup: null,
   waiterResolve: null,
@@ -999,6 +1063,11 @@ function startPureAudioSubtitleSync({ isReplay = false } = {}) {
     }
     if (!progress.started) return;
 
+    if (audioPlayer.cues.length) {
+      showCueAt(audioPlayer.cues, progress.played);
+      if (progress.finished && (isReplay || !state.responseOpen)) stopPureAudioSubtitleSync();
+      return;
+    }
     const sentences = splitSubtitleSentences(state.responseText);
     if (sentences.length) {
       const offsets = progress.segmentStartOffsets || [];
@@ -1041,8 +1110,8 @@ function startPureAudioSubtitleSync({ isReplay = false } = {}) {
       stopPureAudioSubtitleSync();
     }
   };
+  pureAudioSubtitleTimer = window.setInterval(tick, 30);
   tick();
-  pureAudioSubtitleTimer = window.setInterval(tick, 80);
 }
 
 function clearSubtitleSync() {
@@ -1064,8 +1133,27 @@ function showSubtitleLine(text) {
   }
 }
 
-function bindSubtitleForSegment(video, segIndex, isFinal, isWholeTurn = false) {
+function showCueAt(cues, seconds) {
+  for (let i = cues.length - 1; i >= 0; i--) {
+    if (seconds >= cues[i].start) {
+      showSubtitleLine(cues[i].text);
+      return;
+    }
+  }
+}
+
+function bindSubtitleForSegment(video, segIndex, isFinal, isWholeTurn = false, cues = []) {
   clearSubtitleSync();
+  // Fragmented MP4 duration changes while rendering. PCM offsets stay fixed.
+  if (cues.length) {
+    const sync = () => showCueAt(cues, video.currentTime);
+    sync();
+    if (cues.length > 1) {
+      const timer = window.setInterval(sync, 30);
+      segmentState.subtitleCleanup = () => window.clearInterval(timer);
+    }
+    return;
+  }
   const freshSentences = splitSubtitleSentences(state.responseText);
   const sentences = freshSentences.length ? freshSentences : segmentState.lastTurnSentences;
   if (!sentences.length) return;
@@ -1132,6 +1220,7 @@ function beginSegmentTurn() {
   segmentState.finalSegmentIndex = null;
   segmentState.readyMap.clear();
   segmentState.lastTurnUrls = [];
+  segmentState.lastTurnCues = [];
   segmentState.lastTurnSentences = [];
   wakeSegmentWaiter();
 }
@@ -1153,10 +1242,8 @@ function markSegmentTurnEnd(lastSegment) {
   } else {
     segmentState.turnActive = false;
   }
-  setPresence("正在说话", "voice");
-  setBusy(false);
-  refreshStatus();
-  maybeResumeHandsFree();
+  // End of incoming PCM is not end of video playback.
+  if (!segmentState.turnActive) setBusy(false);
   wakeSegmentWaiter();
 }
 
@@ -1175,12 +1262,13 @@ function preloadStandbyIfReady() {
   standby.load();
 }
 
-function enqueueSegment(url, segmentIndex = null, isFinal = true) {
+function enqueueSegment(url, segmentIndex = null, isFinal = true, cues = []) {
   if (!segmentState.turnActive) {
     beginSegmentTurn();
   }
   const idx = segmentIndex !== null ? segmentIndex : segmentState.nextFallbackIndex++;
-  segmentState.readyMap.set(idx, { url, final: isFinal });
+  segmentState.readyMap.set(idx, { url, final: isFinal, cues });
+  segmentState.lastTurnCues[idx] = cues;
   segmentState.lastTurnUrls[idx] = url;
   if (isFinal) {
     segmentState.finalSegmentIndex = idx;
@@ -1208,7 +1296,7 @@ function waitForNextSegment(turnId, timeoutMs = 45000) {
     }
     const timer = window.setTimeout(() => {
       if (segmentState.waiterResolve === done) segmentState.waiterResolve = null;
-      resolve();
+      resolve("timeout");
     }, timeoutMs);
     const done = () => {
       window.clearTimeout(timer);
@@ -1232,19 +1320,10 @@ async function drainSegmentQueue(turnId) {
         ) {
           break;
         }
-        // 兜底：若整轮只有单段 final 视频但服务端序号未从 0 开始，直接开播不等 45s 超时
-        if (
-          !playedAny &&
-          segmentState.finalSegmentIndex !== null &&
-          segmentState.readyMap.has(segmentState.finalSegmentIndex) &&
-          segmentState.readyMap.size === 1
-        ) {
-          segmentState.nextExpectedIndex = segmentState.finalSegmentIndex;
-          continue;
-        }
         // 下一段仍在渲染中：保持当前段尾帧覆盖在屏幕上，绝不闪回原始视频
-        await waitForNextSegment(turnId);
+        const waitResult = await waitForNextSegment(turnId);
         if (turnId !== segmentState.turnId) return;
+        if (waitResult !== "timeout") continue;
         if (!segmentState.readyMap.has(segmentState.nextExpectedIndex)) {
           // 超时或被外部结束
           if (
@@ -1275,7 +1354,13 @@ async function drainSegmentQueue(turnId) {
       const prevVideo = playedAny && nextSlotIndex !== prevSlotIndex ? slots[prevSlotIndex] : null;
 
       // 当前段开播的同时，提前把更后面的那一段预加载进另一个空闲槽位
+      const onPlaying = () => {
+        if (turnId === segmentState.turnId && entry.cues.length)
+          bindSubtitleForSegment(nextVideo, idx, entry.final, false, entry.cues);
+      };
+      nextVideo.addEventListener("playing", onPlaying, { once: true });
       const ok = await playVideoInSlot(nextVideo, nextSlotIndex, entry.url, prevVideo, playedAny);
+      nextVideo.removeEventListener("playing", onPlaying);
       if (turnId !== segmentState.turnId) return;
       if (ok) {
         const wasFirstSegment = !playedAny;
@@ -1285,10 +1370,11 @@ async function drainSegmentQueue(turnId) {
           entry.final ||
           (segmentState.finalSegmentIndex !== null &&
             idx >= segmentState.finalSegmentIndex);
-        bindSubtitleForSegment(nextVideo, idx, isLastSegment, wasFirstSegment && isLastSegment);
+        if (!entry.cues.length)
+          bindSubtitleForSegment(nextVideo, idx, isLastSegment, wasFirstSegment && isLastSegment);
         preloadStandbyIfReady();
         await waitForVideoEnd(nextVideo);
-        clearSubtitleSync();
+        if (turnId === segmentState.turnId) clearSubtitleSync();
       }
       if (turnId !== segmentState.turnId) return;
 
@@ -1306,6 +1392,9 @@ async function drainSegmentQueue(turnId) {
     }
     if (turnId === segmentState.turnId) {
       segmentState.turnActive = false;
+      setBusy(false);
+      maybeResumeHandsFree();
+      $("#interrupt").hidden = true;
       setPresence("在线", "listen");
       restoreIdleAvatar();
     }
@@ -1322,11 +1411,13 @@ function waitForVideoEnd(video) {
       video.removeEventListener("ended", done);
       video.removeEventListener("error", done);
       video.removeEventListener("emptied", done);
+      video.removeEventListener("pause", done);
       resolve();
     };
     video.addEventListener("ended", done);
     video.addEventListener("error", done);
     video.addEventListener("emptied", done);
+    video.addEventListener("pause", done);
   });
 }
 
@@ -1338,41 +1429,56 @@ async function playVideoInSlot(video, slotIndex, url, prevVideo, seamless) {
 
   const alreadyLoaded =
     segmentState.preloadedSlotUrl[slotIndex] === url &&
-    video.getAttribute("src") === url;
-  if (!alreadyLoaded) {
+    video.getAttribute("src") === url &&
+    !video.error &&
+    video.networkState !== HTMLMediaElement.NETWORK_NO_SOURCE;
+  const loadFresh = () => {
     video.pause();
     video.classList.remove("ready", "front", "instant");
     video.src = url;
     segmentState.preloadedSlotUrl[slotIndex] = url;
     video.load();
-  } else {
+  };
+  if (!alreadyLoaded) {
+    loadFresh();
+  } else if (video.currentTime > 0.05) {
     video.currentTime = 0;
   }
 
+  const waitCanPlay = () =>
+    new Promise((resolve, reject) => {
+      const timeout = window.setTimeout(() => {
+        cleanup();
+        reject(new Error("视频预加载超时"));
+      }, 15000);
+      const cleanup = () => {
+        window.clearTimeout(timeout);
+        video.removeEventListener("canplay", ready);
+        video.removeEventListener("error", failed);
+      };
+      const ready = () => {
+        cleanup();
+        resolve();
+      };
+      const failed = () => {
+        cleanup();
+        reject(video.error || new Error("视频加载失败"));
+      };
+      video.addEventListener("canplay", ready, { once: true });
+      video.addEventListener("error", failed, { once: true });
+      if (video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) ready();
+    });
+
   try {
     if (video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
-      await new Promise((resolve, reject) => {
-        const timeout = window.setTimeout(() => {
-          cleanup();
-          reject(new Error("视频预加载超时"));
-        }, 15000);
-        const cleanup = () => {
-          window.clearTimeout(timeout);
-          video.removeEventListener("canplay", ready);
-          video.removeEventListener("error", failed);
-        };
-        const ready = () => {
-          cleanup();
-          resolve();
-        };
-        const failed = () => {
-          cleanup();
-          reject(video.error || new Error("视频加载失败"));
-        };
-        video.addEventListener("canplay", ready, { once: true });
-        video.addEventListener("error", failed, { once: true });
-        if (video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) ready();
-      });
+      try {
+        await waitCanPlay();
+      } catch (err) {
+        if (!alreadyLoaded || request !== state.playbackRequest) throw err;
+        // 预加载期间流式分片偶发异常时自动重建连接重试一次
+        loadFresh();
+        await waitCanPlay();
+      }
     }
     if (request !== state.playbackRequest) return false;
     video.muted = state.muted;
@@ -1392,6 +1498,8 @@ async function playVideoInSlot(video, slotIndex, url, prevVideo, seamless) {
 
     // 即时切换：新槽位直接置顶显示，同时隐藏底层待机视频和旧槽位，杜绝任何半透明重影
     video.classList.add("front", "ready");
+    markTiming("视频首帧");
+    setPresence("正在说话", "voice");
     elements.avatarVideo.classList.add("underneath");
     elements.avatarVideo.pause();
     if (prevVideo && prevVideo !== video) {
@@ -1408,14 +1516,16 @@ async function playVideoInSlot(video, slotIndex, url, prevVideo, seamless) {
 }
 
 async function playRenderedVideo() {
-  const urls = segmentState.lastTurnUrls.filter(Boolean);
+  const urls = segmentState.lastTurnUrls.slice();
+  const cues = segmentState.lastTurnCues.slice();
   const savedSentences = segmentState.lastTurnSentences.slice();
   if (state.lipsyncEnabled && (urls.length || state.latestResultUrl)) {
+    if (state.busy || segmentState.turnActive) return;
     if (!urls.length) urls.push(state.latestResultUrl);
     beginSegmentTurn();
     segmentState.lastTurnSentences = savedSentences;
     urls.forEach((url, index) => {
-      enqueueSegment(url, index, index === urls.length - 1);
+      enqueueSegment(url, index, index === urls.length - 1, cues[index]);
     });
     return;
   }
@@ -1794,7 +1904,7 @@ async function submitText() {
   if (!text) return;
   // 她还在回应时，先不发送——保留你已输入的内容，提示等这句说完再发。
   if (state.busy) {
-    showToast("她还在说，等她说完再发～");
+    showToast("可以先点打断，再发送这句话。");
     elements.messageInput.focus();
     return;
   }
@@ -1806,6 +1916,7 @@ async function submitText() {
   expandDialogue();
   audioPlayer.activate().catch(() => {});
   if (!sendSocket({ type: "user.text", text })) return;
+  startTiming("文字发送");
   addHistory("user", text);
   setTurnLabel(`你说：“${text}”`, true);
   elements.messageInput.value = "";
@@ -1842,6 +1953,8 @@ function uploadAvatar(file) {
     "POST",
     `/api/avatar?driver=${encodeURIComponent(state.avatarDriver)}&filename=${encodeURIComponent(file.name)}`,
   );
+  const uploadOwner = characterStore.activeId;
+  request.setRequestHeader("X-Character-Id", uploadOwner);
   request.upload.addEventListener("progress", (event) => {
     if (event.lengthComputable) {
       elements.uploadProgress.style.width = `${Math.round((event.loaded / event.total) * 100)}%`;
@@ -1851,6 +1964,7 @@ function uploadAvatar(file) {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     elements.uploadProgress.style.width = "100%";
     setTimeout(() => (elements.uploadProgress.style.width = "0%"), 600);
+    if (uploadOwner !== characterStore.activeId) return;
     if (request.status >= 200 && request.status < 300) {
       const payload = JSON.parse(request.responseText);
       state.avatarDriver = payload.driver;
@@ -1917,6 +2031,8 @@ function uploadIdleVideo(file) {
     "POST",
     `/api/idle-video?filename=${encodeURIComponent(file.name)}`,
   );
+  const uploadOwner = characterStore.activeId;
+  request.setRequestHeader("X-Character-Id", uploadOwner);
   request.upload.addEventListener("progress", (event) => {
     if (event.lengthComputable) {
       elements.idleUploadProgress.style.width =
@@ -1927,6 +2043,7 @@ function uploadIdleVideo(file) {
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     elements.idleUploadProgress.style.width = "100%";
     setTimeout(() => (elements.idleUploadProgress.style.width = "0%"), 600);
+    if (uploadOwner !== characterStore.activeId) return;
     if (request.status >= 200 && request.status < 300) {
       const payload = JSON.parse(request.responseText);
       state.idleVideo = payload.idleVideo;
@@ -1948,6 +2065,7 @@ function uploadIdleVideo(file) {
     URL.revokeObjectURL(previewUrl);
   });
   request.addEventListener("error", () => {
+    if (uploadOwner !== characterStore.activeId) { URL.revokeObjectURL(previewUrl); return; }
     state.idleVideo = previous;
     restoreIdleAvatar();
     elements.idleUploadProgress.style.width = "0%";
@@ -2249,4 +2367,4 @@ window.addEventListener("pagehide", () => {
   }
 });
 
-initialize();
+window.addEventListener("DOMContentLoaded", initialize, { once: true });

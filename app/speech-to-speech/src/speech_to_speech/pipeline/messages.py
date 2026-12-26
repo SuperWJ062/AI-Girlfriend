@@ -137,6 +137,8 @@ class AudioOutput(PipelineMessage):
     tag: Literal["audio_output"] = "audio_output"
     audio: bytes | np.ndarray
     cancel_generation: int | None = None
+    # Only the first PCM block of a synthesized utterance carries its text.
+    sentence_text: str | None = None
 
 
 # ── Realtime service → LLM ────────────────────────────────────────────
@@ -165,6 +167,7 @@ class GenerateResponseRequest(PipelineMessage):
 # ── Binary sentinels (audio/output queue) ─────────────────────────────
 
 AUDIO_RESPONSE_DONE: Final[bytes] = b"__RESPONSE_DONE__"
+AUDIO_SENTENCE_DONE: Final[bytes] = b"__SENTENCE_DONE__"
 PIPELINE_END: Final[bytes] = b"END"
 
 PipelineEndSentinel: TypeAlias = Literal[b"END"]

@@ -35,6 +35,8 @@ function fillCharacterEditor(item) {
     elements.characterNameInput.value = item ? item.name : "";
   }
   elements.systemPromptInput.value = item ? item.prompt : "";
+  loadRoleFields(item);
+  showRolePage(item ? rolePage : "人设");
   updateSystemPromptCount();
   if (elements.cancelNewCharacter) {
     elements.cancelNewCharacter.hidden = item !== null;
@@ -43,9 +45,11 @@ function fillCharacterEditor(item) {
   elements.systemPromptStatus.textContent = item
     ? (item.id === characterStore.activeId ? `当前：${item.name}` : `编辑：${item.name}`)
     : "新建角色";
+  if (drafts.has(editingCharacterId)) elements.systemPromptStatus.textContent = "暂存草稿 · 未启用改动";
 }
 
 function startNewCharacter() {
+  if (!canLeaveRole()) return;
   fillCharacterEditor(null);
   if (elements.systemPromptInput) {
     elements.systemPromptInput.placeholder =
@@ -69,6 +73,8 @@ function renderCharacterList() {
     const name = document.createElement("span");
     name.className = "name grow";
     name.textContent = item.name;
+    if (characterStore.items.some(c => c !== item && c.name === item.name))
+      name.append(document.createElement("br"), item.id.slice(-6));
 
     row.append(dot, name);
 
@@ -89,6 +95,8 @@ function renderCharacterList() {
     editBtn.type = "button";
     editBtn.textContent = "编辑";
     editBtn.addEventListener("click", () => {
+      if (!canLeaveRole()) return;
+      rolePage = "人设";
       fillCharacterEditor(item);
       elements.characterNameInput?.focus();
     });
@@ -119,8 +127,37 @@ function syncActivePromptToSocket(prompt, toastMsg) {
   }
 }
 
+function clearBrowserConversationState() {
+  if (state.busy || state.responseOpen || segmentState.turnActive || audioPlayer.sources.size)
+    stopReply(true);
+  state.history = [];
+  elements.historyList.replaceChildren();
+  elements.historyCount.textContent = "0 条";
+  elements.assistantReplies.replaceChildren();
+  setTurnLabel("");
+  state.latestResultUrl = null;
+  state.responseText = "";
+  segmentState.lastTurnUrls = [];
+  segmentState.lastTurnCues = [];
+  segmentState.lastTurnSentences = [];
+  audioPlayer.resetTurn();
+  elements.replayButton.classList.add("hidden");
+  if (!elements.scenePreview.hidden) void clearSceneImage();
+}
+
 function applyCharacterSwitchBundle(payload) {
   if (!payload) return;
+  const active = characterStore.items.find(item => item.active);
+  if (active && state.config?.character?.id !== active.id) {
+    clearBrowserConversationState();
+    elements.voiceList.replaceChildren();
+    elements.voiceStatus.textContent = "正在读取…";
+    closeVoiceEditor();
+    stopVoicePreview();
+    window.dispatchEvent(new Event("character-changed"));
+  }
+  if (!elements.scenePreview.hidden) void clearSceneImage();
+  if ("idleVideo" in payload) state.idleVideo = payload.idleVideo;
   if (state.config) {
     if ("avatar" in payload) state.config.avatar = payload.avatar;
     if ("idleVideo" in payload) state.config.idleVideo = payload.idleVideo;
@@ -141,10 +178,11 @@ function applyCharacterSwitchBundle(payload) {
   if (typeof loadVoices === "function") {
     void loadVoices();
   }
-  window.dispatchEvent(new CustomEvent("character-changed", { detail: { id: payload.id || characterStore.activeId } }));
+  if (active && state.config) state.config.character = {id: active.id, name: active.name};
 }
 
 async function activateCharacter(charId) {
+  if (!canLeaveRole()) return;
   try {
     const response = await fetch(`/api/characters/${encodeURIComponent(charId)}/activate`, {
       method: "POST",
@@ -164,6 +202,7 @@ async function activateCharacter(charId) {
 }
 
 async function deleteCharacter(item) {
+  if (!canLeaveRole()) return;
   if (!window.confirm(`确定删除角色「${item.name}」吗？`)) return;
   try {
     const response = await fetch(`/api/characters/${encodeURIComponent(item.id)}`, {
@@ -174,6 +213,7 @@ async function deleteCharacter(item) {
       throw new Error(payload.detail || `HTTP ${response.status}`);
     }
     const wasActive = item.id === characterStore.activeId;
+    drafts.delete(item.id);
     loadCharacters(payload.characters);
     if (wasActive) {
       applyCharacterSwitchBundle(payload);
@@ -189,7 +229,7 @@ async function deleteCharacter(item) {
 
 async function saveSystemPrompt() {
   const name = (elements.characterNameInput?.value || "").trim();
-  const prompt = elements.systemPromptInput.value.trim();
+  const { prompt, profile } = readRole();
   if (!name) {
     showToast("请先填写角色名称。");
     elements.characterNameInput?.focus();
@@ -214,13 +254,14 @@ async function saveSystemPrompt() {
     const response = await fetch(url, {
       method,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, prompt, activate: true }),
+      body: JSON.stringify({ name, prompt, profile, activate: true }),
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
       throw new Error(payload.detail || `HTTP ${response.status}`);
     }
 
+    forgetRoleDraft();
     editingCharacterId = payload.id || editingCharacterId;
     loadCharacters(payload.characters, { keepEditing: true });
     applyCharacterSwitchBundle(payload);
