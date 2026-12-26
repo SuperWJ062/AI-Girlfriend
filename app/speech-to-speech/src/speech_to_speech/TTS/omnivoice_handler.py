@@ -157,16 +157,29 @@ class OmniVoiceTTSHandler(BaseHandler[TTSIn, TTSOut]):
         if not text:
             return
 
-        for segment in self._segments(text):
+        cancel_gen = tts_input.cancel_generation
+
+        def _is_cancelled() -> bool:
             if self.stop_event.is_set():
+                return True
+            if self.cancel_scope is not None and cancel_gen is not None:
+                return self.cancel_scope.is_stale(cancel_gen)
+            return False
+
+        for segment in self._segments(text):
+            if _is_cancelled():
+                logger.info("OmniVoice TTS 已打断，停止合成剩余句子")
                 return
             try:
                 pcm = self._synthesize(segment)
             except Exception as exc:  # noqa: BLE001
                 logger.error("OmniVoice 合成失败（%s）：%s", segment[:20], exc)
                 continue
+            if _is_cancelled():
+                logger.info("OmniVoice TTS 已打断，丢弃过期合成结果")
+                return
             for start in range(0, len(pcm), self.blocksize):
-                if self.stop_event.is_set():
+                if _is_cancelled():
                     return
                 chunk = pcm[start : start + self.blocksize]
                 if chunk.size and start == 0 and "CYBER_STREAM_SEGMENTS" in os.environ:
@@ -174,7 +187,7 @@ class OmniVoiceTTSHandler(BaseHandler[TTSIn, TTSOut]):
                                       cancel_generation=tts_input.cancel_generation)
                 elif chunk.size:
                     yield chunk
-            if len(pcm) and os.getenv("CYBER_STREAM_SEGMENTS") == "1":
+            if len(pcm) and not _is_cancelled() and os.getenv("CYBER_STREAM_SEGMENTS") == "1":
                 yield AUDIO_SENTENCE_DONE
 
     def on_session_end(self) -> None:

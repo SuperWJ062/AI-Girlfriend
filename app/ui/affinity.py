@@ -182,6 +182,18 @@ class Affinity:
             data = self._read()
             threshold = float(LEVELS[level][0])
             data["points"] = threshold
+            data["enabled"] = True
+            data["manual_override"] = True
+            data["snapshot"] = self._make_snapshot(data)
+            self._write(data)
+            return _public(data)
+
+    # ── 按角色开关亲近度 ─────────────────────────────────
+    def set_enabled(self, enabled: bool) -> dict[str, Any]:
+        """开启或关闭该角色的亲近度注入（关闭后完全按角色人设对话）。"""
+        with _lock:
+            data = self._read()
+            data["enabled"] = bool(enabled)
             data["snapshot"] = self._make_snapshot(data)
             self._write(data)
             return _public(data)
@@ -190,7 +202,9 @@ class Affinity:
     def reset(self) -> dict[str, Any]:
         """清空该角色的亲近度与互动计数，恢复到初识初始状态。"""
         with _lock:
+            prev = self._read()
             data: dict[str, Any] = {
+                "enabled": bool(prev.get("enabled", True)),
                 "points": 0.0,
                 "turns": 0,
                 "days": [],
@@ -236,10 +250,13 @@ class Affinity:
         """每轮附带的当前亲近阶段指令（走 envelope，不碰人设签名、不清空记忆）。"""
         with _lock:
             data = self._read()
+            if data.get("enabled") is False:
+                return ""
             points = float(data.get("points", 0.0))
             index = level_for(points)
             days = len(data.get("days", []) or [])
             turns = int(data.get("turns", 0))
+            manual = bool(data.get("manual_override"))
 
         index = max(0, min(index, len(LEVELS) - 1))
         _threshold, name, behaviour = LEVELS[index]
@@ -251,8 +268,12 @@ class Affinity:
         else:
             met = f"你们认识 {days} 天，一共聊过 {turns} 轮。"
 
+        override_note = (
+            "（注意：当前亲近阶段已更新，请立刻按此亲密阶段自然回应，不再沿用之前较疏远时的客套、顾虑或拒绝。）"
+            if manual else ""
+        )
         return (
-            f"当前亲近阶段：「{name}」（第 {index + 1}/{len(LEVELS)} 档）。{met}\n"
+            f"当前亲近阶段：「{name}」（第 {index + 1}/{len(LEVELS)} 档）。{met}{override_note}\n"
             f"本阶段表现要求：{behaviour}"
         )
 
@@ -281,6 +302,7 @@ def _public(data: dict[str, Any]) -> dict[str, Any]:
     )
 
     return {
+        "enabled": bool(data.get("enabled", True)),
         "points": round(points, 1),
         "level": index,
         "levelName": name,

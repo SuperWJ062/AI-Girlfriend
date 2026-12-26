@@ -872,7 +872,7 @@ def chat_completions(req: ChatRequest, request: Request):
     output_mode = "voice-only" if output_mode == "voice-only" else "digital-human"
     persona = persona_for_output_mode(persona, output_mode)
 
-    if not _run_lock.acquire(blocking=False):
+    if not _run_lock.acquire(timeout=15.0):
         raise HTTPException(409, "上一轮对话正在处理中，请稍后再试。")
     t0 = time.time()
     try:
@@ -908,8 +908,8 @@ def chat_completions(req: ChatRequest, request: Request):
         if rel_stage:
             envelope_dict["relationship_stage"] = rel_stage
             envelope_dict["instruction"] += (
-                " relationship_stage 只在符合当前人设和场景时参考，不能改变角色身份或指定关系。"
-                "不要在台词里说出阶段名、轮数或“好感度”等词。"
+                " relationship_stage 是你们当前真实生效的亲近阶段，优先级高于之前对话里较疏远时的客套、顾虑或拒绝；"
+                "请立即按该阶段的亲密程度自然调整语气、分寸和回应方式（保留角色姓名和基本设定，不要在台词里说出阶段名、轮数或“好感度”等词）。"
             )
         self_app = load_self_appearance_if_needed(prompt, req.self_appearance)
         if self_app:

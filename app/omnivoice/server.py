@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import io
 import logging
 import os
@@ -55,6 +56,7 @@ app = FastAPI(title="OmniVoice sidecar")
 _model = None
 _model_lock = threading.Lock()
 _infer_lock = threading.Lock()
+_infer_count = 0
 _prompt_cache: dict[tuple[str, int, str], object] = {}
 _prompt_cache_lock = threading.Lock()
 _num_step: int = int(os.getenv("OMNIVOICE_NUM_STEP", "16"))
@@ -169,6 +171,37 @@ def _split_clauses(text: str) -> list[str]:
     return merged if len(merged) > 1 else [s]
 
 
+def _trim_edge_silence(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    threshold: float = 0.012,
+    keep_head_ms: int = 40,
+    keep_tail_ms: int = 80,
+) -> np.ndarray:
+    """裁掉合成音频首尾过长静音（保留 40ms 自然起音与 80ms 尾韵，并加 5ms 淡入淡出防爆音）。"""
+    if audio.size == 0 or sr <= 0:
+        return audio
+    hop = max(1, int(sr * 0.01))
+    n_frames = audio.size // hop
+    if n_frames <= 1:
+        return audio
+    framed = audio[: n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(framed * framed, axis=1))
+    active = np.flatnonzero(rms >= threshold)
+    if active.size == 0:
+        return audio
+    start = max(0, int(active[0]) * hop - int(sr * keep_head_ms / 1000))
+    end = min(audio.size, (int(active[-1]) + 1) * hop + int(sr * keep_tail_ms / 1000))
+    trimmed = audio[start:end].copy()
+    fade = min(int(sr * 0.005), trimmed.size // 4)
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        trimmed[:fade] *= ramp
+        trimmed[-fade:] *= ramp[::-1]
+    return trimmed
+
+
 def _to_wav_bytes(pcm: np.ndarray, sr: int = PIPELINE_SR) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -278,22 +311,33 @@ def tts(req: TTSRequest) -> Response:
     if speed is not None:
         gen_kwargs["speed"] = float(speed)
 
+    global _infer_count
     t0 = time.time()
     with _infer_lock:
         generated = model.generate(**gen_kwargs)
+        _infer_count += 1
+        if _infer_count % 10 == 0:
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+        if _infer_count % 30 == 0:
+            gc.collect()
     native_sr = int(getattr(model, "sampling_rate", 24000) or 24000)
     if len(generated) > 1:
         pause = np.zeros(int(native_sr * 0.14), dtype=np.float32)
         pieces: list[np.ndarray] = []
         for idx, chunk in enumerate(generated):
-            arr = np.asarray(chunk, dtype=np.float32).flatten()
+            arr = _trim_edge_silence(np.asarray(chunk, dtype=np.float32).flatten(), native_sr)
             if arr.size > 0:
                 pieces.append(arr)
                 if idx < len(generated) - 1:
                     pieces.append(pause)
         audio = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
     else:
-        audio = np.asarray(generated[0], dtype=np.float32).flatten()
+        audio = _trim_edge_silence(np.asarray(generated[0], dtype=np.float32).flatten(), native_sr)
 
     if native_sr != PIPELINE_SR:
         from scipy.signal import resample_poly

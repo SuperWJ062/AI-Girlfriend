@@ -38,6 +38,7 @@ BLINK_OPEN_FRAMES = int(os.getenv("DITTO_BLINK_OPEN_FRAMES", "45"))
 app = FastAPI(title="Ditto Native Lipsync Server")
 
 _proc_lock = threading.Lock()
+_stdin_lock = threading.Lock()
 _worker_proc: subprocess.Popen[str] | None = None
 _worker_ready = False
 _worker_loading = False
@@ -101,6 +102,13 @@ def _reader_loop(proc: subprocess.Popen[str]) -> None:
                                 "msg": msg.get("msg", "任务完成"),
                             }
                         )
+                if _active_task_code == code:
+                    _active_task_code = None
+                    _job_done_event.set()
+            elif ev == "cancelled":
+                code = msg.get("code")
+                with _tasks_lock:
+                    _tasks.pop(code, None)
                 if _active_task_code == code:
                     _active_task_code = None
                     _job_done_event.set()
@@ -224,8 +232,9 @@ def _dispatch_loop() -> None:
                 _active_task_code = code
             _job_done_event.clear()
             assert proc.stdin is not None
-            proc.stdin.write(json.dumps({"cmd": "render", "job": job}, ensure_ascii=False) + "\n")
-            proc.stdin.flush()
+            with _stdin_lock:
+                proc.stdin.write(json.dumps({"cmd": "render", "job": job}, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
             _job_done_event.wait()
         except Exception as exc:  # noqa: BLE001
             logger.exception("派发任务 %s 失败：%s", code, exc)
@@ -309,9 +318,21 @@ def submit(req: SubmitRequest) -> dict[str, Any]:
 
 @app.post("/easy/cancel")
 def cancel(code: str = Query(...)) -> dict[str, Any]:
-    # Active CUDA work can complete; discard its result without tearing down the model.
+    # 立刻从排队列表移除，并通知 GPU worker 立即打断当前渲染（不卸载模型，立即衔接下一轮）。
     with _tasks_lock:
-        return {"cancelled": _tasks.pop(code, None) is not None}
+        existed = _tasks.pop(code, None) is not None
+        is_active = _active_task_code == code
+    if is_active:
+        with _proc_lock:
+            proc = _worker_proc
+        if proc is not None and proc.poll() is None and proc.stdin is not None:
+            try:
+                with _stdin_lock:
+                    proc.stdin.write(json.dumps({"cmd": "cancel", "code": code}, ensure_ascii=False) + "\n")
+                    proc.stdin.flush()
+            except OSError:
+                pass
+    return {"cancelled": existed or is_active}
 
 
 @app.get("/easy/query")

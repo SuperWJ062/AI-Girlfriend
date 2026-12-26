@@ -32,6 +32,21 @@ class FragmentWriter:
         if status:
             raise RuntimeError(f"FFmpeg streaming encoder failed ({status})")
 
+    def abort(self):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
 
 class VideoWriterByImageIO:
     def __init__(self, video_path, fps=25, **kwargs):
@@ -76,3 +91,9 @@ class VideoWriterByImageIO:
 
     def close(self):
         self.writer.close()
+
+    def abort(self):
+        try:
+            self.writer.close()
+        except Exception:
+            pass

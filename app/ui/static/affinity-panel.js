@@ -4,11 +4,12 @@ let bondLevelShown = null;
 function renderAffinity(data) {
   if (!data || typeof data.level !== "number") return;
   state.affinity = data;
+  const enabled = data.enabled !== false;
 
   const isMax = data.nextAt === null || data.nextAt === undefined;
   const progress = isMax ? 1 : Math.max(0, Math.min(1, data.progress || 0));
 
-  elements.bond.hidden = false;
+  elements.bond.hidden = !enabled;
   elements.bondFill.style.width = `${(progress * 100).toFixed(2)}%`;
   elements.bondTrack.setAttribute("aria-valuenow", Math.round(progress * 100));
   elements.bondTrack.setAttribute(
@@ -35,7 +36,7 @@ function renderAffinity(data) {
     elements.bondMeta.append(hint);
   }
 
-  if (bondLevelShown !== null && data.level > bondLevelShown) {
+  if (enabled && bondLevelShown !== null && data.level > bondLevelShown) {
     elements.bond.classList.remove("levelled");
     void elements.bond.offsetWidth;   // 重启动画
     elements.bond.classList.add("levelled");
@@ -49,22 +50,31 @@ function renderAffinitySettings(data) {
   if (!elements.affinityLevelList || !data) return;
   const levels = Array.isArray(data.levels) ? data.levels : [];
   if (!levels.length) return;
+  const enabled = data.enabled !== false;
 
+  const toggleBtn = document.getElementById("affinityToggleBtn");
+  if (toggleBtn) {
+    toggleBtn.textContent = enabled ? "已开启" : "已关闭";
+    toggleBtn.setAttribute("aria-pressed", String(enabled));
+    toggleBtn.onclick = () => toggleAffinityEnabled(!enabled);
+  }
   if (elements.affinitySettingMeta) {
-    elements.affinitySettingMeta.textContent = data.levelName || "";
+    elements.affinitySettingMeta.textContent = enabled ? (data.levelName || "") : "已关闭";
   }
   const active = levels.find((item) => item.level === data.level) || levels[0];
   if (elements.affinityLevelDesc) {
-    elements.affinityLevelDesc.textContent = active?.description || "";
+    elements.affinityLevelDesc.textContent = enabled
+      ? (active?.description || "")
+      : "当前角色已关闭亲近度系统，对话完全按角色人设进行，不注入亲密阶段指令。";
   }
 
   elements.affinityLevelList.replaceChildren();
   for (const item of levels) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "affinity-level-btn" + (item.level === data.level ? " active" : "");
+    btn.className = "affinity-level-btn" + (enabled && item.level === data.level ? " active" : "");
     btn.setAttribute("role", "radio");
-    btn.setAttribute("aria-checked", String(item.level === data.level));
+    btn.setAttribute("aria-checked", String(enabled && item.level === data.level));
     const title = document.createElement("b");
     title.textContent = item.name;
     const sub = document.createElement("span");
@@ -75,8 +85,34 @@ function renderAffinitySettings(data) {
   }
 }
 
+async function toggleAffinityEnabled(enabled) {
+  const toggleBtn = document.getElementById("affinityToggleBtn");
+  if (toggleBtn) toggleBtn.disabled = true;
+  try {
+    const response = await fetch("/api/affinity/enabled", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || `HTTP ${response.status}`);
+    bondLevelShown = payload.level;
+    renderAffinity(payload);
+    showToast(enabled ? "已开启当前角色的亲近度系统。" : "已关闭当前角色的亲近度系统，完全按人设对话。", 3200);
+  } catch (error) {
+    showToast(`切换亲近度开关失败：${error.message}`);
+  } finally {
+    if (toggleBtn) toggleBtn.disabled = false;
+  }
+}
+
 async function selectAffinityLevel(level) {
-  if (state.affinity && state.affinity.level === level && state.affinity.personaLevel === level) {
+  if (
+    state.affinity &&
+    state.affinity.enabled !== false &&
+    state.affinity.level === level &&
+    state.affinity.personaLevel === level
+  ) {
     return;
   }
   const buttons = elements.affinityLevelList

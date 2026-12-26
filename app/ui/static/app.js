@@ -601,6 +601,7 @@ function restoreIdleAvatar() {
   for (const video of [elements.resultVideo, elements.resultVideoB]) {
     if (!video) continue;
     video.pause();
+    video.muted = true;
     video.classList.remove("ready", "front", "instant");
   }
   const avatar = currentAvatar();
@@ -672,7 +673,7 @@ function setBusy(busy) {
   // 真正提交时再由 submitText 拦下来提示「等她说完」。
   elements.messageInput.disabled = false;
   elements.sendButton.disabled = false;
-  elements.voiceButton.disabled = state.busy || state.socket?.readyState !== WebSocket.OPEN;
+  elements.voiceButton.disabled = state.socket?.readyState !== WebSocket.OPEN;
   elements.composer.classList.toggle("busy", state.busy);
   elements.composerHint.textContent = state.busy
     ? "可随时打断，或先写好下一句"
@@ -809,7 +810,19 @@ function markTiming(step) {
   timingSteps.set(step, Math.round(performance.now() - timingStart));
   $("#turnTiming").textContent = [...timingSteps].map(([label, ms]) => label + "  " + ms + " ms").join("\n");
 }
-function stopReply(notifyServer) {
+function isAssistantActive() {
+  const videoPlaying = [elements.resultVideo, elements.resultVideoB].some(
+    (v) => v && !v.paused && !v.ended,
+  );
+  return Boolean(
+    state.busy ||
+      state.responseOpen ||
+      segmentState.turnActive ||
+      audioPlayer.sources.size ||
+      videoPlaying,
+  );
+}
+function stopReply(notifyServer, { keepMic = false, focusInput = true } = {}) {
   interrupted = true;
   if (notifyServer) sendSocket({type:"response.cancel", playback_only: !state.responseOpen});
   state.responseOpen = false;
@@ -822,13 +835,21 @@ function stopReply(notifyServer) {
   elements.replayButton.classList.add("hidden");
   setBusy(false);
   setPresence("在线", "listen");
-  maybeResumeHandsFree();
-  elements.messageInput.focus();
+  if (!keepMic) maybeResumeHandsFree();
+  if (focusInput) elements.messageInput.focus();
 }
 $("#interrupt").addEventListener("click", () => stopReply(true));
 
 async function handleRealtimeEvent(event) {
   const type = event.type || "";
+  if (type === "input_audio_buffer.speech_started") {
+    if (isAssistantActive()) {
+      stopReply(true, { keepMic: true, focusInput: false });
+      setPresence("正在倾听", "listen");
+      setTurnLabel("我在听，继续说。");
+    }
+    return;
+  }
   if (type === "input_audio_buffer.speech_stopped") startTiming("断句完成");
   if (type === "conversation.item.input_audio_transcription.completed") markTiming("转写返回");
   if (type === "response.created") {
@@ -2224,6 +2245,9 @@ elements.voiceButton.addEventListener("pointerdown", (event) => {
     }
     return;
   }
+  if (isAssistantActive()) {
+    stopReply(true, { keepMic: true, focusInput: false });
+  }
   state.recordingRequested = true;
   state.voicePointerId = event.pointerId;
   elements.voiceOrbWrap.classList.add("holding");
@@ -2254,6 +2278,9 @@ elements.voiceButton.addEventListener("keydown", (event) => {
     !elements.voiceButton.disabled
   ) {
     event.preventDefault();
+    if (!state.handsFree && isAssistantActive()) {
+      stopReply(true, { keepMic: true, focusInput: false });
+    }
     state.recordingRequested = true;
     elements.voiceOrbWrap.classList.add("holding");
     startRecording();

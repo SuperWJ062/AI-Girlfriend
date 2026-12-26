@@ -1577,6 +1577,21 @@ async def set_affinity_level(request: Request) -> dict[str, Any]:
     return updated
 
 
+@app.put("/api/affinity/enabled")
+async def set_affinity_enabled(request: Request) -> dict[str, Any]:
+    try:
+        payload = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="请求内容不是有效的 JSON。") from None
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        raise HTTPException(status_code=400, detail="请提供有效的布尔值 enabled。")
+    updated = current_affinity().set_enabled(enabled)
+    mark_affinity_opening()
+    logger.info("亲近度开关 -> %s (char=%s)", "开启" if enabled else "关闭", active_character_id())
+    return updated
+
+
 
 # ── 参考音色（已拆至 ui/voices.py）──────────────────────────────
 _voices_router, _voice_helpers = create_voices_router(
@@ -2729,6 +2744,8 @@ async def chat_socket(client: WebSocket) -> None:
                         text = str(message.get("text", "")).strip()
                         if not text:
                             continue
+                        for task in tuple(render_tasks):
+                            task.cancel()
                         await upstream.send(
                             json.dumps(
                                 {
@@ -2836,6 +2853,17 @@ async def chat_socket(client: WebSocket) -> None:
                     elif cancelled and event_type.startswith("response."):
                         cancel_sentence_flush()
                         response_audio.clear()
+                        continue
+                    elif event_type == "input_audio_buffer.speech_started":
+                        if render_tasks or response_audio:
+                            cancel_sentence_flush()
+                            response_audio.clear()
+                            cues.clear()
+                            transcript_parts.clear()
+                            segment_index = 0
+                            for task in tuple(render_tasks):
+                                task.cancel()
+                        await notify(event)
                         continue
                     elif event_type == "response.done" and (event.get("response") or {}).get("status") == "cancelled":
                         cancel_sentence_flush()

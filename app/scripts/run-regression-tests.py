@@ -368,6 +368,19 @@ with tempfile.TemporaryDirectory() as td:
                 r_aff.status_code == 200 and "「依恋」" in payload.get("companion_context", "") and hdrs.get("X-Character-Id") == "xiaoman",
                 f"X-Character-Id={hdrs.get('X-Character-Id')}",
             )
+            r_dis = client.put("/api/affinity/enabled", json={"enabled": False})
+            payload_dis = ui_srv.prepare_llm_payload(
+                {"messages": [{"role": "user", "content": "你好"}]},
+                {"name": "deepseek", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-flash", "api_key": "sk-test"},
+            )
+            r_en = client.put("/api/affinity/enabled", json={"enabled": True})
+            check(
+                "UI /api/affinity/enabled 按角色开关亲近度注入",
+                r_dis.status_code == 200 and r_dis.json().get("enabled") is False
+                and payload_dis.get("companion_context") == ""
+                and r_en.status_code == 200 and r_en.json().get("enabled") is True,
+                "disable->empty context, re-enable OK",
+            )
 
             # ASR 动态热词提取验证
             ui_srv._hotwords_cache = ("", 0.0, [])
@@ -463,6 +476,120 @@ with tempfile.TemporaryDirectory() as td:
                                     1: [{"start": 0, "text": "明天见！"}]}
 
             check("字幕随实际 PCM 分段，合并短句后下一段从零开始", asyncio.run(_test_subtitle_clock()))
+
+            # 打断立即中止验证：Ditto /easy/cancel 向 worker 发 cancel 指令，且 OmniVoice TTS 立刻停止后续分段
+            import io as _cio
+            ditto_spec = importlib.util.spec_from_file_location("ditto_srv", ROOT / "app/ditto-server/server.py")
+            ditto_srv = importlib.util.module_from_spec(ditto_spec)
+            ditto_spec.loader.exec_module(ditto_srv)
+
+            class _FakeWorkerProc:
+                def __init__(self):
+                    self.stdin = _cio.StringIO()
+                def poll(self):
+                    return None
+
+            fake_proc = _FakeWorkerProc()
+            ditto_srv._worker_proc = fake_proc
+            ditto_srv._active_task_code = "job-active-1"
+            ditto_srv._tasks["job-active-1"] = {"code": "job-active-1", "status": 1}
+            ditto_srv._tasks["job-queued-2"] = {"code": "job-queued-2", "status": 1}
+            c1 = ditto_srv.cancel("job-active-1")
+            c2 = ditto_srv.cancel("job-queued-2")
+            sent_cmd = json.loads(fake_proc.stdin.getvalue().strip()) if fake_proc.stdin.getvalue().strip() else {}
+            check(
+                "Ditto /easy/cancel 立即通知 worker 中止在途任务并移除排队任务",
+                c1["cancelled"] and c2["cancelled"]
+                and sent_cmd == {"cmd": "cancel", "code": "job-active-1"}
+                and "job-queued-2" not in ditto_srv._tasks,
+                f"ipc={sent_cmd}",
+            )
+
+            sys.path.insert(0, str(ROOT / "app/speech-to-speech/src"))
+            import queue as _q
+            import threading as _th
+            import types as _types
+            import numpy as _np
+            from speech_to_speech.pipeline.cancel_scope import CancelScope
+            from speech_to_speech.TTS.omnivoice_handler import OmniVoiceTTSHandler
+
+            cs = CancelScope()
+            gen = cs.generation
+            tts_h = OmniVoiceTTSHandler(
+                _th.Event(),
+                _q.Queue(),
+                _q.Queue(),
+                setup_kwargs={"should_listen": _th.Event(), "cancel_scope": cs},
+            )
+            called_segs: list[str] = []
+            def _fake_synth(seg: str):
+                called_segs.append(seg)
+                cs.cancel()  # 第一句合成期间触发打断，应丢弃第一句且不再合成后续句
+                return _np.zeros(3200, dtype=_np.int16)
+            tts_h._synthesize = _fake_synth
+            out_items = list(tts_h.process(_types.SimpleNamespace(
+                text="第一句话足够长用来测试打断。第二句话不应该被继续合成。第三句话也绝不能再合成。",
+                cancel_generation=gen,
+                response=None,
+                runtime_config=None,
+                turn_id=None,
+                turn_revision=0,
+            )))
+            check(
+                "OmniVoice TTS 打断后立刻丢弃过期音频并停止后续分段合成",
+                len(called_segs) == 1 and out_items == [],
+                f"synthesized={len(called_segs)}, yielded={len(out_items)}",
+            )
+
+            # 流式 /media/live 归档交接零断流验证
+            orig_out_video = ui_srv.OUTPUT_VIDEO_ROOT
+            ui_srv.OUTPUT_VIDEO_ROOT = td_p / "out_video"
+            try:
+                tc = "livehandoff001"
+                src_live = td_p / f"{tc}-r.mp4"
+                payload_bytes = b"ftypmp42" + b"X" * 16384
+                src_live.write_bytes(payload_bytes)
+                ui_srv.live_jobs[tc] = src_live
+                archived = ui_srv.archive_heygem_result(src_live, tc, keep_source=True)
+                ui_srv.rendered_jobs[tc] = archived
+                src_live.unlink(missing_ok=True)
+                ui_srv.live_jobs.pop(tc, None)
+                r_live = client.get(f"/media/live/{tc}")
+                check(
+                    "UI /media/live 归档交接不断流且重播可用",
+                    r_live.status_code == 200 and r_live.content == payload_bytes and archived.exists(),
+                    f"status={r_live.status_code}, bytes={len(r_live.content)}",
+                )
+            finally:
+                ui_srv.rendered_jobs.pop("livehandoff001", None)
+                ui_srv.live_jobs.pop("livehandoff001", None)
+                ui_srv.OUTPUT_VIDEO_ROOT = orig_out_video
+
+            # StreamSDK.cancel() 与 FragmentWriter.abort() 离线安全退出验证
+            ditto_overlay = ROOT / "runtime" / "ditto-overlay"
+            if ditto_overlay.is_dir() and str(ditto_overlay) not in sys.path:
+                sys.path.insert(0, str(ditto_overlay))
+            sys.path.insert(0, str(ROOT / "app/ditto-talkinghead"))
+            from core.atomic_components.writer import FragmentWriter
+            from stream_pipeline_offline import StreamSDK
+
+            fw = FragmentWriter(str(td_p / "aborted.mp4"), str(td_p / "none.wav"))
+            fw.abort()  # 未启动时调用不抛错
+            fake_sdk = object.__new__(StreamSDK)
+            fake_sdk.cancelled = False
+            fake_sdk.stop_event = _th.Event()
+            for qname in ("audio2motion_queue", "motion_stitch_queue", "warp_f3d_queue", "decode_f3d_queue", "putback_queue", "writer_queue"):
+                q = _q.Queue(maxsize=2)
+                q.put("dummy")
+                setattr(fake_sdk, qname, q)
+            fake_sdk.cancel()
+            check(
+                "Ditto StreamSDK.cancel() 与 FragmentWriter.abort() 安全唤醒并退出",
+                fake_sdk.cancelled is True
+                and fake_sdk.stop_event.is_set()
+                and fake_sdk.writer_queue.get_nowait() is None,
+                "queues unblocked + abort OK",
+            )
     finally:
         ui_srv.CHARACTERS_CONFIG_FILE = orig_chars
         ui_srv.STATE_FILE = orig_state

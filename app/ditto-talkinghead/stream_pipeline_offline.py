@@ -232,6 +232,7 @@ class StreamSDK:
         # self.QUEUE_TIMEOUT = None
 
         self.worker_exception = None
+        self.cancelled = False
         self.stop_event = threading.Event()
 
         self.audio2motion_queue = queue.Queue(maxsize=QUEUE_MAX_SIZE)
@@ -447,6 +448,8 @@ class StreamSDK:
             res_kp_seq = None
             pbar = tqdm(desc="dit")
             while idx < num_frames:
+                if self.stop_event.is_set():
+                    break
                 pbar.update()
                 aud_cond = aud_cond_all[idx:idx + seq_frames][None]
                 if aud_cond.shape[1] < seq_frames:
@@ -456,6 +459,8 @@ class StreamSDK:
                 idx += valid_clip_len
 
             pbar.close()
+            if self.stop_event.is_set() or res_kp_seq is None:
+                break
             res_kp_seq = res_kp_seq[:, :num_frames]
             res_kp_seq = self.audio2motion._smo(res_kp_seq, 0, res_kp_seq.shape[1])
 
@@ -463,6 +468,8 @@ class StreamSDK:
 
             gen_frame_idx = 0
             for x_d_info in x_d_info_list:
+                if self.stop_event.is_set():
+                    break
                 frame_idx = _mirror_index(self.frame_offset + gen_frame_idx, self.source_info_frames)
                 ctrl_kwargs = self._get_ctrl_info(gen_frame_idx)
 
@@ -477,7 +484,8 @@ class StreamSDK:
             self.last_generated_frames = gen_frame_idx
             break
 
-        self.motion_stitch_queue.put(None)
+        if not self.stop_event.is_set():
+            self.motion_stitch_queue.put(None)
 
         
     def _audio2motion_worker(self):
@@ -579,12 +587,59 @@ class StreamSDK:
         
         self.motion_stitch_queue.put(None)
 
+    def _unblock_queues(self):
+        for attr in (
+            "audio2motion_queue",
+            "motion_stitch_queue",
+            "warp_f3d_queue",
+            "decode_f3d_queue",
+            "putback_queue",
+            "writer_queue",
+        ):
+            q = getattr(self, attr, None)
+            if q is None:
+                continue
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def cancel(self):
+        """立即打断当前渲染任务，不卸载模型，唤醒所有阻塞队列快速退出。"""
+        self.cancelled = True
+        stop_ev = getattr(self, "stop_event", None)
+        if stop_ev is not None:
+            stop_ev.set()
+        self._unblock_queues()
+
     def close(self):
-        # flush frames
-        self.audio2motion_queue.put(None)
+        if getattr(self, "cancelled", False):
+            self._unblock_queues()
+        else:
+            # flush frames
+            self.audio2motion_queue.put(None)
         # Wait for worker threads to finish
         for thread in self.thread_list:
             thread.join()
+
+        if getattr(self, "cancelled", False):
+            try:
+                if hasattr(self.writer, "abort"):
+                    self.writer.abort()
+                else:
+                    self.writer.close()
+            except Exception:
+                pass
+            try:
+                self.writer_pbar.close()
+            except Exception:
+                pass
+            return
 
         try:
             self.writer.close()

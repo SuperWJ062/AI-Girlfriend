@@ -14,7 +14,9 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import sys
+import threading
 import time
 from typing import Any
 
@@ -61,6 +63,10 @@ TEMPLATE_N_FRAMES = int(os.getenv("DITTO_TEMPLATE_FRAMES", "150"))
 MAX_SIZE = int(os.getenv("DITTO_MAX_SIZE", "768"))
 
 _video_frame_cursors: dict[str, int] = {}
+_control_lock = threading.Lock()
+_active_task_code: str | None = None
+_cancelled_codes: set[str] = set()
+_sdk_ref: StreamSDK | None = None
 
 
 def _emit(payload: dict[str, Any]) -> None:
@@ -161,8 +167,16 @@ def _warmup_avatar(sdk: StreamSDK) -> None:
 
 
 def _handle_render(sdk: StreamSDK, job: dict[str, Any]) -> None:
+    global _active_task_code
     task_code = job["code"]
+    with _control_lock:
+        if task_code in _cancelled_codes:
+            _cancelled_codes.discard(task_code)
+            _emit({"event": "cancelled", "code": task_code, "msg": "任务已打断"})
+            return
+        _active_task_code = task_code
     t0 = time.perf_counter()
+    out_path: Path | None = None
     try:
         _emit({"event": "progress", "code": task_code, "progress": 10, "msg": "正在生成口型"})
         audio_path = _resolve_media_path(job["audio_url"])
@@ -203,8 +217,23 @@ def _handle_render(sdk: StreamSDK, job: dict[str, Any]) -> None:
                 },
             }
 
+        with _control_lock:
+            if task_code in _cancelled_codes:
+                _cancelled_codes.discard(task_code)
+                _emit({"event": "cancelled", "code": task_code, "msg": "任务已打断"})
+                return
+
         _emit({"event": "progress", "code": task_code, "progress": 35, "msg": "正在生成口型"})
         ditto_run(sdk, str(audio_path), str(source_media), str(out_path), more_kwargs={"setup_kwargs": setup_kwargs})
+
+        if getattr(sdk, "cancelled", False) or task_code in _cancelled_codes:
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            logger.info("任务 %s 已立即打断，耗时 %.2fs", task_code, time.perf_counter() - t0)
+            _emit({"event": "cancelled", "code": task_code, "msg": "任务已打断"})
+            return
 
         if use_video_driver:
             generated_n = int(getattr(sdk, "last_generated_frames", 0) or 0)
@@ -220,31 +249,72 @@ def _handle_render(sdk: StreamSDK, job: dict[str, Any]) -> None:
         logger.info("任务 %s 渲染完成，耗时 %.2fs -> %s", task_code, elapsed, out_path)
         _emit({"event": "done", "code": task_code, "result": f"/{out_name}", "msg": "任务完成"})
     except Exception as exc:  # noqa: BLE001
+        if getattr(sdk, "cancelled", False) or task_code in _cancelled_codes:
+            if out_path is not None:
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            logger.info("任务 %s 已立即打断，耗时 %.2fs", task_code, time.perf_counter() - t0)
+            _emit({"event": "cancelled", "code": task_code, "msg": "任务已打断"})
+            return
         logger.exception("任务 %s 失败：%s", task_code, exc)
         _emit({"event": "error", "code": task_code, "msg": str(exc)})
+    finally:
+        with _control_lock:
+            if _active_task_code == task_code:
+                _active_task_code = None
+            _cancelled_codes.discard(task_code)
 
 
 def main() -> None:
+    global _sdk_ref
     t0 = time.perf_counter()
     cuda_ok = torch.cuda.is_available()
     logger.info("正在加载 Ditto-TalkingHead 模型（GPU=%s）...", cuda_ok)
     sdk = StreamSDK(str(CFG_PKL), str(DATA_MODEL_ROOT))
+    _sdk_ref = sdk
     logger.info("Ditto 模型加载完成，耗时 %.2fs", time.perf_counter() - t0)
     _warmup_avatar(sdk)
     _emit({"event": "ready", "cuda": cuda_ok})
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            cmd = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if cmd.get("cmd") == "render":
-            _handle_render(sdk, cmd["job"])
-        elif cmd.get("cmd") == "exit":
+    job_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+    def _stdin_loop() -> None:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                cmd = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            action = cmd.get("cmd")
+            if action == "render":
+                job_queue.put(cmd["job"])
+            elif action == "cancel":
+                code = str(cmd.get("code") or "")
+                if code:
+                    with _control_lock:
+                        _cancelled_codes.add(code)
+                        should_cancel = (_active_task_code == code)
+                    if should_cancel and _sdk_ref is not None:
+                        _sdk_ref.cancel()
+            elif action == "exit":
+                with _control_lock:
+                    if _sdk_ref is not None:
+                        _sdk_ref.cancel()
+                job_queue.put(None)
+                break
+        job_queue.put(None)
+
+    threading.Thread(target=_stdin_loop, name="ditto-stdin-ctrl", daemon=True).start()
+
+    while True:
+        job = job_queue.get()
+        if job is None:
             break
+        _handle_render(sdk, job)
 
 
 if __name__ == "__main__":

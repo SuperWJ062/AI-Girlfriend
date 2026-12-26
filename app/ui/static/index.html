@@ -239,9 +239,12 @@
     <section hidden data-role-section="关系" class="block">
       <div class="block-head">
         <h3>亲近度</h3>
-        <span class="block-meta" id="affinitySettingMeta">初识</span>
+        <div class="row-actions">
+          <span class="block-meta" id="affinitySettingMeta">初识</span>
+          <button class="quiet-button" id="affinityToggleBtn" type="button">已开启</button>
+        </div>
       </div>
-      <p class="block-note">手动切换你们当前的亲近阶段，切换后下一句立即生效。</p>
+      <p class="block-note">手动切换你们当前的亲近阶段，切换后下一句立即生效；关闭后完全按角色人设对话。</p>
       <div class="affinity-levels" id="affinityLevelList" role="radiogroup" aria-label="亲近度等级"></div>
       <p class="block-note affinity-level-desc" id="affinityLevelDesc"></p>
     </section>
