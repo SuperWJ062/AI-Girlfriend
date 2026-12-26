@@ -41,7 +41,17 @@ $appRoot       = Join-Path $bundleRoot "app"
 $modelsRoot    = Join-Path $bundleRoot "AI-Girlfriend-Models"
 $pythonHome    = Join-Path $bundleRoot "runtime\python311"
 $ffmpegHome    = Join-Path $bundleRoot "runtime\ffmpeg"
-$python        = Join-Path $pythonHome "python.exe"
+$python        = if (Test-Path -LiteralPath (Join-Path $pythonHome "python.exe")) {
+    Join-Path $pythonHome "python.exe"
+} else {
+    Join-Path $pythonHome "Scripts\python.exe"
+}
+if (-not (Test-Path -LiteralPath $python)) {
+    throw "未找到运行环境 ($python)。如果你是从 GitHub 下载的源码，请先双击运行根目录下的「一键安装-环境与模型.cmd」。"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $modelsRoot "lipsync\ditto-talkinghead\ditto_pytorch"))) {
+    throw "未检测到本地模型文件 ($modelsRoot)。请先双击运行「一键安装-环境与模型.cmd」自动下载模型。"
+}
 $sitePackages  = Join-Path $pythonHome "Lib\site-packages"
 $torchLib      = Join-Path $sitePackages "torch\lib"
 $omniOverlay   = Join-Path $bundleRoot "runtime\omni-overlay"
@@ -57,7 +67,8 @@ $omniModel     = Join-Path $modelsRoot "tts\omnivoice"
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
-$env:PATH                 = "$torchLib;$ffmpegHome;$pythonHome;$env:PATH"
+$pythonScripts = Join-Path $pythonHome "Scripts"
+$env:PATH                 = "$torchLib;$ffmpegHome;$pythonHome;$pythonScripts;$env:PATH"
 $env:PYTHONNOUSERSITE     = "1"
 $env:HF_HUB_OFFLINE       = "1"
 $env:TRANSFORMERS_OFFLINE = "1"

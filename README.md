@@ -1,23 +1,52 @@
-# AI Girlfriend · Windows 原生 Ditto 数字人版
+# AI Girlfriend · Windows 原生 Ditto 实时视频数字人
 
-一个开箱即用的本地实时语音视频陪伴系统。内置便携版 Python、FFmpeg、全部依赖与离线模型，无需配置环境，无需 WSL2 或 Docker，复制到本地双击即可运行。
+一个运行在 Windows 原生环境下的实时语音视频陪伴系统，基于 **Ditto-TalkingHead** 全脸扩散驱动、**OmniVoice** 零样本声音克隆、**Paraformer-zh** 中文实时语音识别与本地向量长期记忆，无需 WSL2 或 Docker。
 
 ---
 
-## 一、快速上手（如何使用）
+## 一、安装与快速上手
 
 ### 1. 环境要求
 - **操作系统**：Windows 10 / 11（64 位）
 - **显卡**：NVIDIA 独立显卡 + 较新驱动（建议显存 ≥ 12 GB）
-  - 开启「数字人」模式：本项目合计约占 **~9.0 GB** 显存
+  - 开启「数字人」模式：合计约占 **~9.0 GB** 显存
   - 关闭「数字人」开关（纯语音模式）：自动卸载视频模型，仅占 **~4.5 GB** 显存
+- **基础软件**：Python 3.11（若未安装，一键安装脚本会尝试通过 `winget` 自动安装）
 - **网络与 API**：需联网并配置支持多模态视觉的 OpenAI 兼容 API Key（推荐 `deepseek-flash` 等）
 
-### 2. 启动与首次配置
-1. 双击根目录下的 **`一键启动-Ditto原生数字人.cmd`**，等待终端依次启动 4 项服务并自动打开浏览器（`http://127.0.0.1:7860`）。
-2. 点击网页右上角 **「设置」**：
+### 2. 一键自动安装（从 GitHub 克隆源码）
+本仓库不含体积庞大的运行环境与模型权重（合计约 7.77 GB），首次使用只需运行一次一键安装脚本即可**全自动部署环境并下载全部开源模型**：
+
+```powershell
+git clone https://github.com/SuperWJ062/AI-Girlfriend.git
+cd AI-Girlfriend
+```
+
+1. **双击根目录下的 `一键安装-环境与模型.cmd`**（或在终端运行 `.\install.ps1`）：
+   - 会询问是否开启**国内下载镜像加速**（PyPI 清华源 + HuggingFace `hf-mirror.com`，国内用户直接回车即可）；
+   - 自动在 `runtime\python311` 创建独立 Python 3.11 环境（不污染系统环境）；
+   - 自动下载并配置 Windows 版 `FFmpeg`、主环境依赖及 `Ditto` / `OmniVoice` 隔离依赖层；
+   - 自动下载全部 6 个本地开源模型到 `AI-Girlfriend-Models\`（支持断点续传，已存在的会自动跳过）。
+2. **常用安装脚本参数**（可选，PowerShell 中运行）：
+   ```powershell
+   .\install.ps1 -UseMirror                  # 强制使用国内镜像，免交互
+   .\install.ps1 -SkipRuntime -UseMirror     # 已有运行环境，仅自动下载/补齐模型
+   .\install.ps1 -CudaVersion cu126          # 指定 PyTorch CUDA 版本（默认 cu124）
+   ```
+   如需单独检查模型完整性或手动补下某一个模型，可运行：
+   ```powershell
+   .\runtime\python311\Scripts\python.exe app\scripts\download_models.py --check
+   .\runtime\python311\Scripts\python.exe app\scripts\download_models.py --mirror --only ditto
+   ```
+
+> **提示**：如果你下载的是已打包好的离线整合包（已包含 `runtime/` 与 `AI-Girlfriend-Models/`），可直接跳过安装步骤，双击启动脚本即可。
+
+### 3. 启动与首次配置
+1. 双击根目录下的 **`一键启动-Ditto原生数字人.cmd`**，等待终端依次启动 5 项本地服务并自动打开浏览器（`http://127.0.0.1:7860`）。
+2. 点击网页右上角 **「设置」**，完成三项基础配置：
    - **语言模型**：填写你的 API Base URL、模型名和 API Key（点击保存生效）。
-   - **角色影像 / 待机影像**：上传你喜欢的人物视频（不上传则使用默认演示视频）。
+   - **声音克隆**：在「声音」面板上传一段 **3～10 秒干净单句人声** 与对应的逐字文本（源码仓库不包含默认私人录音，详见 [app/voices/README.md](app/voices/README.md)）。
+   - **角色影像 / 待机影像**：上传你喜欢的人物正面图片或视频。
 3. **关闭程序**：直接关闭启动时弹出的终端黑框，脚本会自动清理所有后台服务进程与端口。
 
 ### 3. 日常交互方式
@@ -39,15 +68,16 @@
 
 ## 二、项目用到的所有模型
 
-### 1. 本地离线模型（位于 `AI-Girlfriend-Models/`，磁盘合计约 **7.77 GB**）
+### 1. 本地离线模型（由 `一键安装-环境与模型.cmd` 自动下载至 `AI-Girlfriend-Models/`，合计约 **7.77 GB**）
 
-| 模块 | 模型名称 | 作用 | 运行设备 | 磁盘大小 | 显存占用（参考） |
-| :--- | :--- | :--- | :--- | ---: | ---: |
-| **声音克隆 (TTS)** | `omnivoice` | 文字转语音与音色克隆，内置多音字纠偏（`:8791`） | GPU | 3.04 GB | ~2.5 GB |
-| **数字人驱动 (Lipsync)** | `ditto-talkinghead` | Windows 原生口型、眨眼与头部微动（`:8383`） | GPU | 2.16 GB | ~4.5 GB（关开关自动释放） |
-| **语音识别 (STT)** | `paraformer-zh` + `ct-punc` | 阿里达摩院中文实时语音转文字与标点恢复（`:8766`） | GPU | 2.10 GB | ~2.0 GB |
-| **长期记忆向量 (Memory)** | `multilingual-e5-small` | 历史对话语义检索（`:8790`） | CPU | 470 MB | 0 |
-| **语音活动检测 (VAD)** | `silero-vad` | 检测开口与静音停顿断句（`:8766`） | CPU | 12 MB | 0 |
+| 模块 | 模型名称 | 上游开源仓库 | 作用 | 运行设备 | 磁盘大小 | 显存占用（参考） |
+| :--- | :--- | :--- | :--- | :---: | ---: | ---: |
+| **声音克隆 (TTS)** | `omnivoice` | [k2-fsa/OmniVoice](https://huggingface.co/k2-fsa/OmniVoice) | 文字转语音与音色克隆，内置多音字纠偏（`:8791`） | GPU | 3.04 GB | ~2.5 GB |
+| **数字人驱动 (Lipsync)** | `ditto-talkinghead` | [digital-avatar/ditto-talkinghead](https://huggingface.co/digital-avatar/ditto-talkinghead) | Windows 原生口型、眨眼与头部微动（`:8383`） | GPU | 2.16 GB | ~4.5 GB（关开关自动释放） |
+| **语音识别 (STT)** | `paraformer-zh` | [ModelScope Paraformer-zh](https://modelscope.cn/models/iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch) | 阿里达摩院中文实时语音转文字（`:8766`） | GPU | 1.00 GB | ~1.5 GB |
+| **标点恢复 (Punc)** | `ct-punc` | [ModelScope CT-Punc](https://modelscope.cn/models/iic/punc_ct-transformer_cn-en-common-vocab471067-large) | 中文实时标点恢复（`:8766`） | GPU | 1.10 GB | ~0.5 GB |
+| **长期记忆向量 (Memory)** | `multilingual-e5-small` | [intfloat/multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) | 历史对话语义检索（`:8790`） | CPU | 470 MB | 0 |
+| **语音活动检测 (VAD)** | `silero-vad` | [snakers4/silero-vad](https://github.com/snakers4/silero-vad) | 检测开口与静音停顿断句（`:8766`） | CPU | 12 MB | 0 |
 
 ### 2. 云端 API 模型（不占本地磁盘与显存）
 - **对话大脑 + 情境看图 + 角色外貌识别 + 长期事实抽取**：通过你在网页设置里配置的 OpenAI 兼容 API 调用（当前默认适配 `deepseek-flash`，也可切换为其他支持视觉的大模型）。
@@ -58,9 +88,11 @@
 
 ```text
 项目根目录/
-├── 一键启动-Ditto原生数字人.cmd      # 唯一启动入口（双击运行）
-├── launch-ditto.ps1                  # 启动编排脚本（管理 5 个本地服务端口与退出清理）
-├── README.md                         # 本说明文档
+├── 一键安装-环境与模型.cmd          # 首次使用双击入口（自动装环境 + 下载全部 6 个开源模型）
+├── install.ps1                      # 自动安装编排脚本（Python 3.11、FFmpeg、隔离依赖层与模型下载）
+├── 一键启动-Ditto原生数字人.cmd      # 日常启动入口（双击运行）
+├── launch-ditto.ps1                 # 启动编排脚本（管理 5 个本地服务端口与退出清理）
+├── README.md                        # 本说明文档
 ├── AI-Girlfriend-Models/             # 所有本地离线 AI 模型权重（7.77 GB）
 │   ├── lipsync/ditto-talkinghead/    # Ditto 数字人模型权重与配置
 │   ├── tts/omnivoice/                # OmniVoice 声音克隆模型
