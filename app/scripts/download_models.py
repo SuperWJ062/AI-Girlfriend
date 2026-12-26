@@ -169,9 +169,15 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    # 确保下载阶段不处于离线模式
+    # 确保下载阶段不处于离线模式，并接入 Windows 系统根证书库（解决部分网络下 xethub/HF SSL 校验失败）
     os.environ.pop("HF_HUB_OFFLINE", None)
     os.environ.pop("TRANSFORMERS_OFFLINE", None)
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    try:
+        import truststore
+        truststore.inject_into_ssl()
+    except ImportError:
+        pass
     if args.mirror and not os.environ.get("HF_ENDPOINT"):
         os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
 

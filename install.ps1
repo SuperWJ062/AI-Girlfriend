@@ -203,81 +203,123 @@ if (-not $SkipRuntime) {
 
     # 安装 Python 依赖（主环境 + Ditto 覆盖层 + OmniVoice 覆盖层）
     Write-Step "4/5 安装 Python 依赖（主环境 + Ditto / OmniVoice 隔离层）"
-    & $VenvPython -m pip install --upgrade pip @PipIndexArgs
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $VenvPython -m pip install --upgrade pip @PipIndexArgs
 
-    # 4.1 PyTorch CUDA
-    $torchCheck = & $VenvPython -c "import torch; print('cuda' if torch.cuda.is_available() else 'cpu')" 2>$null
-    if ($torchCheck -ne "cuda") {
-        $torchIndex = "https://download.pytorch.org/whl/$CudaVersion"
-        Write-Host "  [1/4] 安装 PyTorch ($CudaVersion)..." -ForegroundColor Gray
-        & $VenvPython -m pip install torch torchaudio torchvision --index-url $torchIndex
-        if ($LASTEXITCODE -ne 0) { throw "PyTorch 安装失败，可尝试指定 -CudaVersion cu124 / cu126 / cu128 重试。" }
-    } else {
-        Write-Host "  [1/4] PyTorch CUDA 已就绪，跳过" -ForegroundColor Green
+        # 4.1 PyTorch CUDA（避免在未安装 torch 时写 stderr）
+        $torchCheck = & $VenvPython -c "import importlib.util; print('has_torch' if importlib.util.find_spec('torch') else 'no_torch')" 2>$null
+        $hasCudaTorch = $false
+        if ($torchCheck -eq "has_torch") {
+            $cudaCheck = & $VenvPython -c "import torch; print('cuda' if torch.cuda.is_available() else 'cpu')" 2>$null
+            if ($cudaCheck -eq "cuda") { $hasCudaTorch = $true }
+        }
+        if (-not $hasCudaTorch) {
+            $torchIndex = "https://download.pytorch.org/whl/$CudaVersion"
+            Write-Host "  [1/4] 安装 PyTorch ($CudaVersion)..." -ForegroundColor Gray
+            & $VenvPython -m pip install torch torchaudio torchvision --index-url $torchIndex
+            if ($LASTEXITCODE -ne 0) { throw "PyTorch 安装失败，可尝试指定 -CudaVersion cu124 / cu126 / cu128 重试。" }
+        } else {
+            Write-Host "  [1/4] PyTorch CUDA 已就绪，跳过" -ForegroundColor Green
+        }
+
+        # 4.2 主环境核心依赖
+        Write-Host "  [2/4] 安装主环境核心依赖（FunASR、FastAPI、Transformers 4.57 等）..." -ForegroundColor Gray
+        $mainPackages = @(
+            "transformers==4.57.3",
+            "huggingface_hub>=0.26.0,<1.0.0",
+            "funasr>=1.2.0",
+            "modelscope>=1.20.0",
+            "fastapi>=0.115.0",
+            "uvicorn[standard]>=0.30.0",
+            "httpx>=0.27.0",
+            "pydantic>=2.8.0",
+            "websockets>=13.0",
+            "python-multipart>=0.0.9",
+            "numpy>=1.26.0",
+            "scipy>=1.13.0",
+            "pillow>=10.0.0",
+            "opencv-python-headless>=4.10.0",
+            "soundfile>=0.12.1",
+            "librosa>=0.10.2",
+            "jieba>=0.42.1",
+            "PyYAML>=6.0.1",
+            "requests>=2.31.0",
+            "rich>=13.7.0",
+            "nltk>=3.8.1",
+            "einops>=0.8.0",
+            "safetensors>=0.4.3",
+            "sentencepiece>=0.2.0",
+            "accelerate>=0.34.0",
+            "onnxruntime>=1.19.0",
+            "sounddevice>=0.5.0",
+            "openai>=2.0.0",
+            "lingua-language-detector>=2.0.2",
+            "pydub>=0.25.1",
+            "truststore>=0.9.0"
+        )
+        & $VenvPython -m pip install @mainPackages @PipIndexArgs
+        if ($LASTEXITCODE -ne 0) { throw "主环境依赖安装失败" }
+
+        # 安装本地 speech-to-speech 管线包（不覆盖已锁定的核心依赖）
+        $s2sDir = Join-Path $AppDir "speech-to-speech"
+        if ((Test-Path -LiteralPath (Join-Path $s2sDir "setup.py")) -or (Test-Path -LiteralPath (Join-Path $s2sDir "pyproject.toml"))) {
+            & $VenvPython -m pip install --no-deps -e $s2sDir
+            if ($LASTEXITCODE -ne 0) { throw "本地 speech-to-speech 安装失败" }
+        }
+
+        # 4.3 Ditto 独立覆盖层
+        Write-Host "  [3/4] 安装 Ditto 数字人覆盖层 (runtime\ditto-overlay)..." -ForegroundColor Gray
+        New-Item -ItemType Directory -Force -Path $DittoOverlay | Out-Null
+        $dittoPackages = @(
+            "onnxruntime-gpu",
+            "mediapipe",
+            "scikit-image",
+            "imageio",
+            "imageio-ffmpeg",
+            "colored",
+            "filetype",
+            "matplotlib",
+            "sounddevice"
+        )
+        & $VenvPython -m pip install --upgrade --target $DittoOverlay @dittoPackages @PipIndexArgs
+        if ($LASTEXITCODE -ne 0) { throw "Ditto 覆盖层依赖安装失败" }
+
+        # 4.4 OmniVoice 独立覆盖层（需 transformers 5.x，与主环境 4.57.3 严格隔离，但复用主环境 CUDA PyTorch）
+        Write-Host "  [4/4] 安装 OmniVoice 声音克隆覆盖层 (runtime\omni-overlay)..." -ForegroundColor Gray
+        if (Test-Path -LiteralPath $OmniOverlay) { Remove-Item -Recurse -Force $OmniOverlay }
+        New-Item -ItemType Directory -Force -Path $OmniOverlay | Out-Null
+        $omniDeps = @(
+            "transformers==5.15.1",
+            "huggingface_hub>=1.0.0",
+            "hydra-core",
+            "omegaconf",
+            "webdataset",
+            "jamo",
+            "jaconv",
+            "kaldiio",
+            "tensorboardx",
+            "umap-learn",
+            "pynndescent",
+            "torch-complex",
+            "cloudpickle",
+            "braceexpand",
+            "jieba",
+            "librosa",
+            "soundfile"
+        )
+        & $VenvPython -m pip install --upgrade --target $OmniOverlay @omniDeps @PipIndexArgs
+        if ($LASTEXITCODE -ne 0) { throw "OmniVoice 覆盖层依赖安装失败" }
+        & $VenvPython -m pip install --no-deps --upgrade --target $OmniOverlay omnivoice @PipIndexArgs
+        if ($LASTEXITCODE -ne 0) { throw "OmniVoice 包安装失败" }
+        # 清理可能被间接拉入的 CPU 版 torch/numpy 及联网 kernels 包，确保始终复用主环境的 CUDA PyTorch 且完全离线可用
+        foreach ($conflict in @("torch", "torchaudio", "torchvision", "torch-*.dist-info", "torchaudio-*.dist-info", "torchvision-*.dist-info", "numpy", "numpy-*.dist-info", "numpy.libs", "kernels", "kernels-*.dist-info")) {
+            Get-ChildItem -Path $OmniOverlay -Filter $conflict -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
-
-    # 4.2 主环境核心依赖
-    Write-Host "  [2/4] 安装主环境核心依赖（FunASR、FastAPI、Transformers 4.57 等）..." -ForegroundColor Gray
-    $mainPackages = @(
-        "transformers==4.57.3",
-        "huggingface_hub>=0.26.0,<1.0.0",
-        "funasr>=1.2.0",
-        "modelscope>=1.20.0",
-        "fastapi>=0.115.0",
-        "uvicorn[standard]>=0.30.0",
-        "httpx>=0.27.0",
-        "pydantic>=2.8.0",
-        "websockets>=13.0",
-        "python-multipart>=0.0.9",
-        "numpy>=1.26.0",
-        "scipy>=1.13.0",
-        "pillow>=10.0.0",
-        "opencv-python-headless>=4.10.0",
-        "soundfile>=0.12.1",
-        "librosa>=0.10.2",
-        "jieba>=0.42.1",
-        "PyYAML>=6.0.1",
-        "requests>=2.31.0",
-        "rich>=13.7.0",
-        "nltk>=3.8.1",
-        "einops>=0.8.0",
-        "safetensors>=0.4.3",
-        "sentencepiece>=0.2.0",
-        "accelerate>=0.34.0",
-        "onnxruntime>=1.19.0",
-        "sounddevice>=0.5.0"
-    )
-    & $VenvPython -m pip install @mainPackages @PipIndexArgs
-    if ($LASTEXITCODE -ne 0) { throw "主环境依赖安装失败" }
-
-    # 安装本地 speech-to-speech 管线包（不覆盖已锁定的核心依赖）
-    $s2sDir = Join-Path $AppDir "speech-to-speech"
-    if (Test-Path -LiteralPath (Join-Path $s2sDir "setup.py") -or (Test-Path -LiteralPath (Join-Path $s2sDir "pyproject.toml"))) {
-        & $VenvPython -m pip install --no-deps -e $s2sDir
-    }
-
-    # 4.3 Ditto 独立覆盖层
-    Write-Host "  [3/4] 安装 Ditto 数字人覆盖层 (runtime\ditto-overlay)..." -ForegroundColor Gray
-    New-Item -ItemType Directory -Force -Path $DittoOverlay | Out-Null
-    $dittoPackages = @(
-        "onnxruntime-gpu",
-        "mediapipe",
-        "scikit-image",
-        "imageio",
-        "imageio-ffmpeg",
-        "colored",
-        "filetype",
-        "matplotlib",
-        "sounddevice"
-    )
-    & $VenvPython -m pip install --upgrade --target $DittoOverlay @dittoPackages @PipIndexArgs
-    if ($LASTEXITCODE -ne 0) { throw "Ditto 覆盖层依赖安装失败" }
-
-    # 4.4 OmniVoice 独立覆盖层（需 transformers 5.x，与主环境 4.57.3 严格隔离）
-    Write-Host "  [4/4] 安装 OmniVoice 声音克隆覆盖层 (runtime\omni-overlay)..." -ForegroundColor Gray
-    New-Item -ItemType Directory -Force -Path $OmniOverlay | Out-Null
-    & $VenvPython -m pip install --upgrade --target $OmniOverlay omnivoice @PipIndexArgs
-    if ($LASTEXITCODE -ne 0) { throw "OmniVoice 覆盖层依赖安装失败" }
 }
 
 # 初始化默认配置文件
@@ -300,8 +342,15 @@ if (-not $SkipModels) {
     $dlScript = Join-Path $AppDir "scripts\download_models.py"
     $dlArgs = @($dlScript)
     if ($UseMirror) { $dlArgs += "--mirror" }
-    & $VenvPython @dlArgs
-    if ($LASTEXITCODE -ne 0) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $VenvPython @dlArgs
+        $dlExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($dlExit -ne 0) {
         throw "部分模型下载失败，可重新运行 一键安装-环境与模型.cmd 继续（支持断点续传）。"
     }
 }

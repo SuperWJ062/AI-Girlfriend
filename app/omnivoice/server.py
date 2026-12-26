@@ -76,17 +76,27 @@ def _load_model():
         if _model is not None:
             return _model
         import torch
+        try:
+            # 防止新版 transformers 在离线模式下默认启用远程 Hub kernels 导致加载失败
+            import transformers.modeling_utils as _tf_mu
+            if hasattr(_tf_mu.PreTrainedModel, "set_use_kernels"):
+                _tf_mu.PreTrainedModel.set_use_kernels = lambda self, *a, **kw: None
+        except Exception:
+            pass
         from omnivoice import OmniVoice
 
         if not _model_dir.is_dir():
             raise RuntimeError(f"OmniVoice 模型目录不存在：{_model_dir}")
         logger.info("loading OmniVoice from %s", _model_dir)
         t0 = time.time()
-        _model = OmniVoice.from_pretrained(
-            str(_model_dir),
+        load_kwargs = dict(
             device_map="cuda:0" if torch.cuda.is_available() else "cpu",
             dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
         )
+        try:
+            _model = OmniVoice.from_pretrained(str(_model_dir), use_kernels=False, **load_kwargs)
+        except TypeError:
+            _model = OmniVoice.from_pretrained(str(_model_dir), **load_kwargs)
         logger.info("OmniVoice loaded in %.1fs", time.time() - t0)
     return _model
 
