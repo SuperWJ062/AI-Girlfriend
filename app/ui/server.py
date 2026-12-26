@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import time
 import uuid
@@ -29,6 +30,22 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 
 from ui.affinity import Affinity
+from ui import llm_providers as _llm_providers
+from ui.asr_correct import create_asr_correct_router
+from ui.backup import create_backup_router
+from ui.characters import (
+    create_characters_router,
+    normalize_character_name,
+    normalize_system_prompt as _normalize_system_prompt_impl,
+    system_prompt_update_event,
+)
+from ui.voices import (
+    ALLOWED_VOICE_SUFFIXES,
+    MAX_VOICE_AUDIO_BYTES,
+    MAX_VOICE_SECONDS,
+    create_voices_router,
+    normalize_voice_name,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS_ROOT = ROOT.parent / "AI-Girlfriend-Models"
@@ -47,7 +64,21 @@ AFFINITY_FILE = DATA_ROOT / "affinity.json"
 VOICES_ROOT = ROOT / "voices"
 OMNIVOICE_URL = os.getenv("OMNIVOICE_URL", "http://127.0.0.1:8791")
 affinity = Affinity(AFFINITY_FILE)
+_affinity_pool: dict[str, Affinity] = {}
 CHARACTERS_CONFIG_FILE = ROOT / "config" / "characters.json"
+
+
+def current_affinity(char_id: str | None = None) -> Affinity:
+    """按角色返回独立好感度实例：默认角色沿用顶层 affinity.json，其余角色独立分桶。"""
+    cid = str(char_id or active_character_id() or CHARACTER).strip() or CHARACTER
+    if cid == "xiaoman":
+        return affinity
+    safe_cid = re.sub(r"[^a-zA-Z0-9_-]+", "", cid) or "default"
+    inst = _affinity_pool.get(safe_cid)
+    if inst is None:
+        inst = Affinity(DATA_ROOT / "characters" / safe_cid / "affinity.json")
+        _affinity_pool[safe_cid] = inst
+    return inst
 
 REALTIME_URL = os.getenv("CYBER_REALTIME_URL", "ws://127.0.0.1:8766/v1/realtime")
 _realtime_url = urlsplit(REALTIME_URL)
@@ -143,6 +174,10 @@ local_llm_process: subprocess.Popen[bytes] | None = None
 startup_local_llm_pid = STARTUP_LOCAL_LLM_PID
 active_chat_client: Any | None = None
 active_chat_client_id = ""
+SHUTDOWN_ON_CLOSE = os.getenv("CYBER_SHUTDOWN_ON_CLOSE", "0") == "1"
+SHUTDOWN_GRACE_SECONDS = float(os.getenv("CYBER_SHUTDOWN_GRACE_SECONDS", "5.0"))
+MANAGED_PIDS_FILE = DATA_ROOT / "runtime" / "managed-pids.json"
+_shutdown_timer_task: asyncio.Task[None] | None = None
 
 
 @app.middleware("http")
@@ -197,151 +232,33 @@ DSH_BRIDGE_URL = os.getenv("CYBER_DSH_BRIDGE_URL", "http://127.0.0.1:8790/v1")
 
 
 def default_llm_provider_config() -> dict[str, Any]:
-    return {"active": "", "providers": []}
+    return _llm_providers.default_llm_provider_config()
 
 
 def read_llm_provider_config() -> dict[str, Any]:
-    if not LLM_PROVIDER_FILE.exists():
-        return default_llm_provider_config()
-    try:
-        saved = read_json_config(LLM_PROVIDER_FILE)
-    except (OSError, json.JSONDecodeError):
-        return default_llm_provider_config()
-    if not isinstance(saved, dict):
-        return default_llm_provider_config()
-
-    # 兼容旧格式（单一 provider），自动升级成列表
-    if "providers" not in saved and saved.get("base_url"):
-        legacy = {
-            "id": "legacy",
-            "label": "已有配置",
-            "base_url": str(saved.get("base_url", "")),
-            "api_key": str(saved.get("api_key", "")),
-            "model": str(saved.get("model", "")),
-            "custom": True,
-        }
-        return {"active": "legacy", "providers": [legacy]}
-
-    providers = [p for p in saved.get("providers", []) if isinstance(p, dict) and p.get("id")]
-    active = str(saved.get("active", ""))
-    if providers and not any(p["id"] == active for p in providers):
-        active = providers[0]["id"]
-    return {"active": active, "providers": providers}
+    return _llm_providers.read_llm_provider_config(LLM_PROVIDER_FILE, read_json_config)
 
 
 def public_llm_provider_config() -> dict[str, Any]:
     """给前端看的版本：密钥只报告有无，不回传内容。"""
-    config = read_llm_provider_config()
-    return {
-        "active": config["active"],
-        "providers": [
-            {
-                "id": p["id"],
-                "label": p.get("label", p["id"]),
-                "baseUrl": p.get("base_url", ""),
-                "model": p.get("model", ""),
-                "custom": bool(p.get("custom")),
-                "hasApiKey": bool(p.get("api_key")),
-            }
-            for p in config["providers"]
-        ],
-        "presets": LLM_MODEL_PRESETS,
-    }
+    return _llm_providers.public_llm_provider_config(read_llm_provider_config(), LLM_MODEL_PRESETS)
 
 
 def active_llm_provider() -> dict[str, Any] | None:
-    config = read_llm_provider_config()
-    for provider in config["providers"]:
-        if provider["id"] == config["active"]:
-            return provider
-    return None
+    return _llm_providers.active_llm_provider(read_llm_provider_config())
 
 
 def normalize_llm_base_url(value: Any) -> str:
-    if not isinstance(value, str):
-        raise ValueError("Base URL 必须是文本。")
-    base_url = value.strip().rstrip("/")
-    if not base_url or len(base_url) > 2048:
-        raise ValueError("Base URL 不能为空或超过 2048 个字符。")
-    parsed = urlsplit(base_url)
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError("Base URL 必须是有效的 HTTP(S) API 地址。")
-    return base_url
+    return _llm_providers.normalize_llm_base_url(value)
 
 
 def apply_provider_action(payload: dict[str, Any]) -> dict[str, Any]:
     """按前端发来的动作改提供方列表，返回新的配置。"""
-    config = read_llm_provider_config()
-    providers: list[dict[str, Any]] = config["providers"]
-    action = str(payload.get("action", "upsert"))
-    target = str(payload.get("id", "")).strip()
-
-    def find(pid: str) -> dict[str, Any] | None:
-        return next((p for p in providers if p["id"] == pid), None)
-
-    if action == "activate":
-        if not find(target):
-            raise ValueError("要启用的提供方不存在。")
-        config["active"] = target
-
-    elif action == "remove":
-        if not find(target):
-            raise ValueError("要删除的提供方不存在。")
-        providers[:] = [p for p in providers if p["id"] != target]
-        if config["active"] == target:
-            config["active"] = providers[0]["id"] if providers else ""
-
-    elif action == "clear-key":
-        provider = find(target)
-        if not provider:
-            raise ValueError("提供方不存在。")
-        provider["api_key"] = ""
-
-    elif action == "upsert":
-        base_url = normalize_llm_base_url(payload.get("baseUrl"))
-        model = str(payload.get("model", "")).strip()
-        if not model or len(model) > 200 or any(c.isspace() for c in model):
-            raise ValueError("模型名称不能为空或包含空格。")
-
-        label = str(payload.get("label", "")).strip()
-        pid = target or re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-") or uuid.uuid4().hex[:8]
-
-        provider = find(pid)
-        if provider is None:
-            provider = {"id": pid, "api_key": ""}
-            providers.append(provider)
-        provider["label"] = label or provider.get("label") or pid
-        provider["base_url"] = base_url
-        provider["model"] = model
-        provider["custom"] = bool(payload.get("custom", provider.get("custom", False)))
-
-        api_key = payload.get("apiKey")
-        if isinstance(api_key, str) and api_key.strip():
-            if len(api_key) > 4096:
-                raise ValueError("API Key 不能超过 4096 个字符。")
-            provider["api_key"] = api_key.strip()
-        if not provider["api_key"]:
-            raise ValueError("请先填写 API Key。")
-
-        if payload.get("activate", True):
-            config["active"] = pid
-
-    else:
-        raise ValueError(f"未知操作：{action}")
-
-    return config
+    return _llm_providers.apply_provider_action(read_llm_provider_config(), payload)
 
 
 def persist_llm_provider_config(config: dict[str, Any]) -> None:
-    LLM_PROVIDER_FILE.parent.mkdir(parents=True, exist_ok=True)
-    write_json_config(LLM_PROVIDER_FILE, config)
+    _llm_providers.persist_llm_provider_config(LLM_PROVIDER_FILE, config, write_json_config)
 
 
 # 新会话开场时，下一次请求要不要带上"你们处到哪一步了"。
@@ -507,9 +424,9 @@ def prepare_llm_payload(payload: dict[str, Any], provider: dict[str, Any]) -> di
     global _affinity_opening_pending
     prepared = dict(payload)
     prepared["model"] = provider.get("model", "")
-    if _affinity_opening_pending:
-        prepared["companion_context"] = affinity.opening_context()
-        _affinity_opening_pending = False
+    # 每轮都附带当前亲近阶段指令（走 envelope，不触发 DSH 重启），确保手动切换或自然升级立刻持续生效
+    prepared["companion_context"] = current_affinity().opening_context()
+    _affinity_opening_pending = False
     if _active_scene and _active_scene.get("summary"):
         used = int(_active_scene.get("used_turns", 0))
         prefix = "用户刚发给你看的现场画面：" if used == 0 else "用户当前所处的现场画面（刚才发给你的照片）："
@@ -570,44 +487,54 @@ def llm_completion_target(provider: dict[str, Any]) -> tuple[str, dict[str, str]
         "X-Upstream-Label": provider.get("label", ""),
         # 以服务端保存的开关为准，bridge 用它选择本轮回复篇幅。
         "X-Companion-Output-Mode": "digital-human" if lipsync_enabled() else "voice-only",
+        # 传递当前激活角色 ID，DSH Bridge 据此物理隔离每个角色的记忆库与会话
+        "X-Character-Id": active_character_id(),
     }
     return endpoint, headers
 
 
 def normalize_system_prompt(value: Any) -> str:
-    if not isinstance(value, str):
-        raise ValueError("System Prompt 必须是文本。")
-    prompt = value.strip()
-    if len(prompt) < 20:
-        raise ValueError("System Prompt 至少需要二十个字符。")
-    if len(prompt) > MAX_SYSTEM_PROMPT_CHARACTERS:
-        raise ValueError(
-            f"System Prompt 不能超过 {MAX_SYSTEM_PROMPT_CHARACTERS} 个字符。"
-        )
-    return prompt
+    return _normalize_system_prompt_impl(value, max_chars=MAX_SYSTEM_PROMPT_CHARACTERS)
 
 
-def current_system_prompt() -> str:
-    characters = read_json_config(CHARACTERS_CONFIG_FILE)
-    character = characters.get(CHARACTER, {})
-    return str(character.get("system_prompt", "")).strip()
-
-
-def persist_system_prompt(prompt: str) -> None:
-    characters = read_json_config(CHARACTERS_CONFIG_FILE)
-    character = characters.setdefault(CHARACTER, {})
-    character["system_prompt"] = prompt
-    write_json_config(CHARACTERS_CONFIG_FILE, characters)
-
-
-def system_prompt_update_event(prompt: str) -> dict[str, Any]:
+async def _on_character_activated(char_id: str) -> dict[str, Any]:
+    """切换角色时同步该角色绑定的音色、形象、待机视频与独立好感度。"""
+    state = read_state()
+    profiles = state.get("character_profiles")
+    prof = profiles.get(char_id) if isinstance(profiles, dict) else None
+    bound_voice = str(prof.get("voice") or "").strip() if isinstance(prof, dict) else ""
+    if bound_voice and (VOICES_ROOT / bound_voice).is_dir():
+        try:
+            await omnivoice_set_voice(bound_voice)
+        except HTTPException:
+            logger.debug("切换角色时语音服务未就绪，稍后生效：%s", bound_voice)
+    if not cached_avatar_appearance():
+        schedule_avatar_appearance_refresh()
+    mark_affinity_opening()
     return {
-        "type": "session.update",
-        "session": {
-            "type": "realtime",
-            "instructions": prompt,
-        },
+        "avatar": avatar_payload(),
+        "idleVideo": idle_video_payload(),
+        "affinity": current_affinity(char_id).state(),
+        "voice": bound_voice,
     }
+
+
+_characters_router, _char_helpers = create_characters_router(
+    get_characters_file=lambda: CHARACTERS_CONFIG_FILE,
+    get_default_character=lambda: CHARACTER,
+    get_max_prompt_chars=lambda: MAX_SYSTEM_PROMPT_CHARACTERS,
+    read_json_fn=read_json_config,
+    write_json_fn=write_json_config,
+    read_state_fn=read_state,
+    write_state_fn=write_state,
+    on_character_activated=_on_character_activated,
+)
+active_character_id = _char_helpers["active_character_id"]
+persist_active_character_id = _char_helpers["persist_active_character_id"]
+list_characters_payload = _char_helpers["list_characters_payload"]
+current_system_prompt = _char_helpers["current_system_prompt"]
+persist_system_prompt = _char_helpers["persist_system_prompt"]
+app.include_router(_characters_router)
 
 
 def ensure_default_avatar() -> None:
@@ -649,12 +576,38 @@ def persist_avatar_driver(driver: str) -> None:
     write_state(state)
 
 
+def _char_profile_entry(state: dict[str, Any], char_id: str | None = None) -> dict[str, Any]:
+    cid = str(char_id or active_character_id() or CHARACTER).strip() or CHARACTER
+    profiles = state.get("character_profiles")
+    if isinstance(profiles, dict) and isinstance(profiles.get(cid), dict):
+        return profiles[cid]
+    return {}
+
+
+def bind_character_voice(voice_name: str) -> None:
+    """把选定/上传的音色绑定到当前激活角色。"""
+    state = read_state()
+    cid = active_character_id()
+    profiles = state.setdefault("character_profiles", {})
+    prof = profiles.setdefault(cid, {})
+    prof["voice"] = voice_name
+    write_state(state)
+
+
 def avatar_state(
     state: dict[str, Any] | None = None,
     driver: str | None = None,
 ) -> dict[str, str]:
     state = state or read_state()
     selected = normalize_avatar_driver(driver or current_avatar_driver(state))
+    prof = _char_profile_entry(state)
+    prof_avatars = prof.get("avatars") if isinstance(prof.get("avatars"), dict) else {}
+    stored = prof_avatars.get(selected, {})
+    if isinstance(stored, dict) and stored.get("filename"):
+        return {
+            "filename": str(stored["filename"]),
+            "original_name": str(stored.get("original_name", "")),
+        }
     avatars = state.get("avatars", {})
     stored = avatars.get(selected, {}) if isinstance(avatars, dict) else {}
     if selected == "video" and (not isinstance(stored, dict) or not stored.get("filename")):
@@ -764,7 +717,10 @@ def avatar_payload(driver: str | None = None) -> dict[str, Any] | None:
 
 def idle_video_state(state: dict[str, Any] | None = None) -> dict[str, str]:
     state = state or read_state()
-    stored = state.get("idle_video", {})
+    prof = _char_profile_entry(state)
+    stored = prof.get("idle_video") if isinstance(prof.get("idle_video"), dict) else None
+    if not stored or not stored.get("filename"):
+        stored = state.get("idle_video", {})
     if not isinstance(stored, dict) or not stored.get("filename"):
         return {}
     return {
@@ -896,6 +852,58 @@ async def tcp_ready(host: str, port: int) -> bool:
         return False
 
 
+def _cancel_shutdown_timer() -> None:
+    global _shutdown_timer_task
+    if _shutdown_timer_task is not None and not _shutdown_timer_task.done():
+        _shutdown_timer_task.cancel()
+    _shutdown_timer_task = None
+
+
+def _kill_managed_sibling_processes() -> None:
+    pids: list[int] = []
+    if MANAGED_PIDS_FILE.exists():
+        try:
+            data = json.loads(MANAGED_PIDS_FILE.read_text(encoding="utf-8"))
+            raw = data.get("pids") or []
+            pids = [int(p) for p in raw if isinstance(p, int) and p > 0 and p != os.getpid()]
+        except Exception:  # noqa: BLE001
+            pids = []
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+    for pid in pids:
+        try:
+            subprocess.run(
+                [taskkill, "/PID", str(pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+                timeout=3,
+                check=False,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _schedule_browser_close_shutdown() -> None:
+    global _shutdown_timer_task
+    if not SHUTDOWN_ON_CLOSE:
+        return
+    _cancel_shutdown_timer()
+
+    async def _grace_and_exit() -> None:
+        try:
+            await asyncio.sleep(SHUTDOWN_GRACE_SECONDS)
+            if active_chat_client is not None:
+                return
+            logger.info("浏览器已关闭（%.1fs 内无重连），正在退出全部后台服务...", SHUTDOWN_GRACE_SECONDS)
+            _kill_managed_sibling_processes()
+            os._exit(0)
+        except asyncio.CancelledError:
+            return
+
+    _shutdown_timer_task = asyncio.create_task(_grace_and_exit())
+
+
 async def claim_chat_client(
     client: Any,
     client_id: str,
@@ -904,6 +912,7 @@ async def claim_chat_client(
 
     if not client_id:
         return False, None
+    _cancel_shutdown_timer()
     previous = active_chat_client
     active_chat_client = client
     active_chat_client_id = client_id
@@ -916,6 +925,7 @@ async def release_chat_client(client: Any) -> None:
     if active_chat_client is client:
         active_chat_client = None
         active_chat_client_id = ""
+        _schedule_browser_close_shutdown()
 
 
 async def wait_for_realtime_slot(timeout_seconds: float = 15.0) -> bool:
@@ -1189,17 +1199,20 @@ async def shutdown() -> None:
 @app.get("/api/config")
 async def get_config() -> dict[str, Any]:
     driver = current_avatar_driver()
+    chars_payload = list_characters_payload()
+    active_item = next((c for c in chars_payload["items"] if c["active"]), None)
     return {
         "character": {
-            "id": CHARACTER,
-            "name": "小满" if CHARACTER == "xiaoman" else "凛",
+            "id": chars_payload["activeId"],
+            "name": active_item["name"] if active_item else chars_payload["activeId"],
             "subtitle": "本地陪伴实验 / LOCAL PRESENCE",
         },
+        "characters": chars_payload,
         "avatar": avatar_payload(driver),
         "idleVideo": idle_video_payload(),
         "systemPrompt": current_system_prompt(),
         "llmProvider": public_llm_provider_config(),
-        "affinity": affinity.state(),
+        "affinity": current_affinity().state(),
         "lipsync": {
             "driver": driver,
             "enabled": lipsync_enabled(),   # 前端以这个为准，不看自己的 localStorage
@@ -1236,26 +1249,7 @@ async def update_avatar_driver(request: Request) -> dict[str, Any]:
     }
 
 
-@app.put("/api/system-prompt")
-async def update_system_prompt(request: Request) -> dict[str, Any]:
-    try:
-        payload = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        raise HTTPException(status_code=400, detail="请求内容不是有效的 JSON。") from None
-
-    try:
-        prompt = normalize_system_prompt(payload.get("prompt") if isinstance(payload, dict) else None)
-        persist_system_prompt(prompt)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    except (OSError, json.JSONDecodeError) as error:
-        raise HTTPException(status_code=500, detail=f"保存 System Prompt 失败：{error}") from error
-
-    return {
-        "ok": True,
-        "prompt": prompt,
-        "characters": len(prompt),
-    }
+# 多角色与 System Prompt 路由已拆至 ui/characters.py 并通过 _characters_router 注册
 
 
 @app.put("/api/llm-provider")
@@ -1332,7 +1326,7 @@ async def proxy_llm_chat_completions(request: Request) -> Response:
                 media_type=upstream.headers.get("content-type", "application/json"),
             )
 
-        affinity.record_turn()
+        current_affinity().record_turn()
 
         async def stream_body():
             try:
@@ -1358,7 +1352,7 @@ async def proxy_llm_chat_completions(request: Request) -> Response:
         ) from error
     # 只有真答上来了才记分：上游报错那次不算相处过
     if upstream.is_success:
-        affinity.record_turn()
+        current_affinity().record_turn()
     return Response(
         content=upstream.content,
         status_code=upstream.status_code,
@@ -1376,8 +1370,16 @@ async def memory_proxy(request: Request, memory_path: str = "") -> Response:
         target += "/" + memory_path
     try:
         async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.request(request.method, target, params=request.query_params,
-                content=await request.body(), headers={"Content-Type": "application/json"})
+            response = await client.request(
+                request.method,
+                target,
+                params=request.query_params,
+                content=await request.body(),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Character-Id": active_character_id(),
+                },
+            )
         return Response(response.content, status_code=response.status_code, media_type="application/json")
     except httpx.HTTPError:
         raise HTTPException(503, "记忆服务暂不可用，请稍后重试。") from None
@@ -1385,235 +1387,138 @@ async def memory_proxy(request: Request, memory_path: str = "") -> Response:
 
 @app.post("/api/reset")
 async def reset_memory() -> Response:
-    """彻底重置记忆：转发到 dsh-bridge 的 /reset（清检查点、历史与好感度）。"""
+    """彻底重置当前角色记忆：转发到 dsh-bridge 的 /reset 并清零该角色好感度。"""
+    cid = active_character_id()
     target = DSH_BRIDGE_URL.rstrip("/").removesuffix("/v1") + "/reset"
     try:
         async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.post(target)
+            response = await client.post(target, headers={"X-Character-Id": cid})
+        if response.is_success:
+            try:
+                current_affinity(cid).set_level(0)
+            except Exception:
+                pass
         return Response(response.content, status_code=response.status_code, media_type="application/json")
     except httpx.HTTPError:
         raise HTTPException(503, "记忆服务暂不可用，请稍后重试。") from None
 
 
+_hotwords_cache: tuple[str, float, list[str]] = ("", 0.0, [])
+
+
+def asr_hotwords() -> list[str]:
+    """提取当前角色名 + 记忆里的用户名字，作为 ASR 纠偏动态热词（15 秒缓存）。"""
+    global _hotwords_cache
+    cid = active_character_id()
+    now = time.monotonic()
+    if _hotwords_cache[0] == cid and (now - _hotwords_cache[1]) < 15.0:
+        return list(_hotwords_cache[2])
+
+    words: list[str] = []
+    seen: set[str] = set()
+
+    def _add(w: str) -> None:
+        cleaned = w.strip()
+        if 1 < len(cleaned) <= 10 and cleaned not in seen:
+            seen.add(cleaned)
+            words.append(cleaned)
+
+    try:
+        chars = read_json_config(CHARACTERS_CONFIG_FILE)
+        entry = chars.get(cid) if isinstance(chars, dict) else None
+        if isinstance(entry, dict):
+            label = str(entry.get("label") or "").strip()
+            if label:
+                _add(label.split("·")[0].strip())
+            prompt = str(entry.get("system_prompt") or "")
+            m = re.search(r"你是([\u4e00-\u9fa5A-Za-z]{2,8})[，,。！!\s]", prompt)
+            if m:
+                _add(m.group(1))
+    except Exception:
+        pass
+
+    # 从当前角色的长期记忆库读取用户姓名/称呼（只读、轻量）
+    dsh_home = ROOT / "dsh-bridge" / "dsh-home"
+    db_path = (
+        dsh_home / "long-term-memory.sqlite"
+        if cid == "xiaoman"
+        else dsh_home / "characters" / re.sub(r"[^a-zA-Z0-9_-]+", "", cid) / "long-term-memory.sqlite"
+    )
+    if db_path.is_file():
+        try:
+            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5) as conn:
+                rows = conn.execute(
+                    "SELECT key, value FROM facts WHERE status='active' AND (key LIKE '%名%' OR key LIKE '%称呼%' OR key LIKE '%叫%') LIMIT 8"
+                ).fetchall()
+            for _k, val in rows:
+                _add(str(val or ""))
+        except Exception:
+            pass
+
+    _hotwords_cache = (cid, now, words)
+    return list(words)
+
+
+# ASR 错别字纠偏路由已拆至 ui/asr_correct.py
+app.include_router(
+    create_asr_correct_router(
+        get_active_provider=active_llm_provider,
+        get_hotwords=asr_hotwords,
+    )
+)
+# 个人数据一键导出备份路由（ui/backup.py）
+app.include_router(
+    create_backup_router(
+        get_app_root=lambda: ROOT,
+        get_data_root=lambda: DATA_ROOT,
+    )
+)
+
+
+@app.post("/api/client-bye")
+async def client_bye() -> dict[str, Any]:
+    if SHUTDOWN_ON_CLOSE and active_chat_client is None:
+        _schedule_browser_close_shutdown()
+    return {"ok": True}
+
+
 @app.get("/api/affinity")
 async def get_affinity() -> dict[str, Any]:
-    return affinity.state()
+    return current_affinity().state()
 
 
-
-# ── 参考音色（我们加的）────────────────────────────────────────
-# OmniVoice 是克隆式 TTS：没有内置音色表，声音完全来自一段参考音频 +
-# 这段音频的逐字文本。所以"换个声音"对用户来说就是传一段自己的录音。
-#
-# 目录约定（和旁挂服务约好的）：
-#   voices/<音色名>/ref_audio.wav   参考音频，16k 单声道
-#   voices/<音色名>/ref_text.txt    逐字文本
-#
-# 换音色不重启管线：管线那边的 handler 不再固定 voice，由旁挂服务的当前
-# 音色说了算，这里只负责写文件 + 通知它换（见 omnivoice/server.py 的说明）。
-
-MAX_VOICE_AUDIO_BYTES = 30 * 1024 * 1024
-MAX_VOICE_SECONDS = 20          # 参考音频超过这个长度会被截断
-ALLOWED_VOICE_SUFFIXES = (".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac", ".webm")
-_VOICE_NAME_FORBIDDEN = re.compile(r"[\\/:*?\"<>|\x00-\x1f]")
-
-
-def normalize_voice_name(value: Any) -> str:
-    """音色名就是文件夹名，得挡住路径穿越和奇怪字符。"""
-    name = str(value or "").strip()
-    if not name:
-        raise ValueError("音色需要一个名字。")
-    if len(name) > 40:
-        raise ValueError("音色名不能超过 40 个字。")
-    if _VOICE_NAME_FORBIDDEN.search(name) or name in {".", ".."} or name.startswith("."):
-        raise ValueError("音色名里不能有路径符号，也不能用点开头。")
-    return name
-
-
-def voice_entries() -> list[dict[str, Any]]:
-    """扫 voices/ 下所有带参考音频的目录。没有音频的目录不算数。"""
-    if not VOICES_ROOT.is_dir():
-        return []
-    entries: list[dict[str, Any]] = []
-    for folder in sorted(VOICES_ROOT.iterdir()):
-        if not folder.is_dir() or folder.name.startswith("."):
-            continue
-        audio = next(
-            (f for f in sorted(folder.iterdir()) if f.suffix.lower() in ALLOWED_VOICE_SUFFIXES),
-            None,
-        )
-        if audio is None:
-            continue
-        ref_text = ""
-        text_file = folder / "ref_text.txt"
-        if text_file.exists():
-            try:
-                ref_text = text_file.read_text(encoding="utf-8").strip()
-            except OSError:
-                ref_text = ""
-        entries.append({"name": folder.name, "refText": ref_text, "bytes": audio.stat().st_size})
-    return entries
-
-
-async def omnivoice_active_voice() -> str:
-    """问旁挂服务当前用的是哪个。它没起来就返回空，不影响列表显示。"""
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(4.0)) as client:
-            response = await client.get(f"{OMNIVOICE_URL.rstrip('/')}/voices")
-        if response.is_success:
-            return str(response.json().get("active", "") or "")
-    except (httpx.RequestError, json.JSONDecodeError, ValueError):
-        pass
-    return ""
-
-
-async def omnivoice_set_voice(name: str) -> None:
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0)) as client:
-            response = await client.post(
-                f"{OMNIVOICE_URL.rstrip('/')}/voices/active", json={"name": name}
-            )
-    except httpx.RequestError as error:
-        raise HTTPException(
-            status_code=502,
-            detail=f"语音服务没连上，音色没切成：{type(error).__name__}",
-        ) from error
-    if not response.is_success:
-        detail = "语音服务拒绝了这个音色。"
-        try:
-            detail = str(response.json().get("detail", detail))
-        except (json.JSONDecodeError, ValueError):
-            pass
-        raise HTTPException(status_code=response.status_code, detail=detail)
-
-
-async def normalize_reference_audio(source: Path, target: Path) -> None:
-    """统一成 16k 单声道 PCM。
-
-    管线固定吃 16k，先转好省得每次合成再转；顺手砍掉视频轨和超长部分——
-    参考音频越长，合成结果越容易把原音频里的内容串进来。
-    """
-    ffmpeg = resolve_ffmpeg()
-    if ffmpeg is None:
-        raise RuntimeError(FFMPEG_MISSING)
-    process = await asyncio.create_subprocess_exec(
-        ffmpeg, "-y", "-v", "error",
-        "-i", str(source),
-        "-vn",
-        "-t", str(MAX_VOICE_SECONDS),
-        "-ac", "1",
-        "-ar", "16000",
-        "-c:a", "pcm_s16le",
-        str(target),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        _, stderr = await asyncio.wait_for(process.communicate(), timeout=180)
-    except TimeoutError:
-        process.kill()
-        await process.wait()
-        raise RuntimeError("参考音频转码超时。") from None
-    if process.returncode != 0 or not target.exists() or target.stat().st_size == 0:
-        message = stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"这段音频解不开：{message or 'ffmpeg 没有输出'}")
-
-
-@app.get("/api/voices")
-async def get_voices() -> dict[str, Any]:
-    return {"voices": voice_entries(), "active": await omnivoice_active_voice()}
-
-
-@app.post("/api/voice")
-async def upload_voice(
-    request: Request,
-    name: str = Query(..., min_length=1, max_length=40),
-    filename: str = Query(..., min_length=1, max_length=240),
-    ref_text: str = Query(..., min_length=1, max_length=400),
-) -> dict[str, Any]:
-    try:
-        voice_name = normalize_voice_name(name)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-
-    transcript = ref_text.strip()
-    if not transcript:
-        raise HTTPException(status_code=422, detail="得填上这段录音里说的原话，一个字都不能差。")
-
-    suffix = Path(filename).suffix.lower()
-    if suffix not in ALLOWED_VOICE_SUFFIXES:
-        raise HTTPException(status_code=415, detail="参考音频支持 WAV、MP3、FLAC、M4A、OGG、AAC。")
-
-    VOICES_ROOT.mkdir(parents=True, exist_ok=True)
-    staging = VOICES_ROOT / f".upload-{uuid.uuid4().hex[:8]}{suffix}"
-    total = 0
-    try:
-        with staging.open("wb") as output:
-            async for chunk in request.stream():
-                total += len(chunk)
-                if total > MAX_VOICE_AUDIO_BYTES:
-                    raise HTTPException(status_code=413, detail="参考音频不能超过 30MB。")
-                output.write(chunk)
-        if total == 0:
-            raise HTTPException(status_code=400, detail="上传的音频是空的。")
-
-        folder = VOICES_ROOT / voice_name
-        folder.mkdir(parents=True, exist_ok=True)
-        # 先转到临时文件，成功了再替换：转码失败不该把原来那个音色弄坏
-        converted = folder / f".ref-{uuid.uuid4().hex[:8]}.wav"
-        try:
-            await normalize_reference_audio(staging, converted)
-        except RuntimeError as error:
-            converted.unlink(missing_ok=True)
-            raise HTTPException(status_code=422, detail=str(error)) from error
-
-        # 清掉这个音色下的旧音频，免得挑音频时挑到上一份
-        for old in folder.iterdir():
-            if old.suffix.lower() in ALLOWED_VOICE_SUFFIXES and old != converted:
-                old.unlink(missing_ok=True)
-        os.replace(converted, folder / "ref_audio.wav")
-        (folder / "ref_text.txt").write_text(transcript, encoding="utf-8")
-    finally:
-        staging.unlink(missing_ok=True)
-
-    await omnivoice_set_voice(voice_name)
-    return {"ok": True, "voices": voice_entries(), "active": voice_name}
-
-
-@app.put("/api/voice")
-async def activate_voice(request: Request) -> dict[str, Any]:
+@app.put("/api/affinity/level")
+async def set_affinity_level(request: Request) -> dict[str, Any]:
     try:
         payload = await request.json()
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise HTTPException(status_code=400, detail="请求内容不是有效的 JSON。") from None
+    raw_level = payload.get("level")
+    if isinstance(raw_level, bool) or not isinstance(raw_level, int):
+        raise HTTPException(status_code=400, detail="请提供有效的亲近度等级序号。")
     try:
-        voice_name = normalize_voice_name((payload or {}).get("name"))
+        updated = current_affinity().set_level(raw_level)
     except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    if not (VOICES_ROOT / voice_name).is_dir():
-        raise HTTPException(status_code=404, detail=f"没有叫「{voice_name}」的音色。")
-    await omnivoice_set_voice(voice_name)
-    return {"ok": True, "voices": voice_entries(), "active": voice_name}
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    mark_affinity_opening()
+    logger.info("亲近度手动切换 -> %s (level=%s, char=%s)", updated.get("levelName"), raw_level, active_character_id())
+    return updated
 
 
-@app.delete("/api/voice")
-async def delete_voice(name: str = Query(..., min_length=1, max_length=40)) -> dict[str, Any]:
-    try:
-        voice_name = normalize_voice_name(name)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    folder = VOICES_ROOT / voice_name
-    if not folder.is_dir():
-        raise HTTPException(status_code=404, detail=f"没有叫「{voice_name}」的音色。")
-    remaining = [item for item in voice_entries() if item["name"] != voice_name]
-    if not remaining:
-        raise HTTPException(status_code=409, detail="这是最后一个音色了，删掉她就没声音了。")
-    shutil.rmtree(folder, ignore_errors=True)
-    active = await omnivoice_active_voice()
-    if active == voice_name or not active:
-        await omnivoice_set_voice(remaining[0]["name"])
-        active = remaining[0]["name"]
-    return {"ok": True, "voices": remaining, "active": active}
+
+# ── 参考音色（已拆至 ui/voices.py）──────────────────────────────
+_voices_router, _voice_helpers = create_voices_router(
+    get_voices_root=lambda: VOICES_ROOT,
+    get_omnivoice_url=lambda: OMNIVOICE_URL,
+    resolve_ffmpeg_fn=resolve_ffmpeg,
+    ffmpeg_missing_msg=FFMPEG_MISSING,
+    on_voice_selected=bind_character_voice,
+)
+voice_entries = _voice_helpers["voice_entries"]
+omnivoice_active_voice = _voice_helpers["omnivoice_active_voice"]
+omnivoice_set_voice = _voice_helpers["omnivoice_set_voice"]
+normalize_reference_audio = _voice_helpers["normalize_reference_audio"]
+app.include_router(_voices_router)
 
 
 @app.get("/api/status")
@@ -1625,6 +1530,71 @@ async def get_status() -> dict[str, Any]:
 async def report_resident_llm() -> dict[str, Any]:
     """Compatibility response for pages opened before Qwen became resident."""
     return {"ok": True, "managed": False, "status": "resident"}
+
+
+async def normalize_image_to_avatar_video(source: Path, target: Path) -> None:
+    """将单张人像图片转为 2 秒 25fps 标准 H.264 MP4（供浏览器展示与 Ditto 单图驱动）。"""
+    ffmpeg = resolve_ffmpeg()
+    if ffmpeg is None:
+        raise RuntimeError(FFMPEG_MISSING)
+    # 先用 Pillow 纠正 EXIF 旋转并统一成 RGB PNG，避免手机竖拍照片横过来
+    prepared = target.with_suffix(".prep.png")
+    try:
+        def _prep() -> None:
+            with Image.open(source) as img:
+                from PIL import ImageOps
+                img = ImageOps.exif_transpose(img).convert("RGB")
+                w, h = img.size
+                max_side = 1280
+                if max(w, h) > max_side:
+                    ratio = max_side / float(max(w, h))
+                    w, h = max(2, int(w * ratio)), max(2, int(h * ratio))
+                    img = img.resize((w, h), Image.Resampling.LANCZOS)
+                w, h = w - (w % 2), h - (h % 2)
+                if (w, h) != img.size:
+                    img = img.crop((0, 0, max(2, w), max(2, h)))
+                img.save(prepared, format="PNG")
+        await asyncio.to_thread(_prep)
+    except (UnidentifiedImageError, OSError) as exc:
+        prepared.unlink(missing_ok=True)
+        raise RuntimeError(f"无法读取该图片文件：{exc}") from exc
+
+    try:
+        process = await asyncio.create_subprocess_exec(
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-loop",
+            "1",
+            "-framerate",
+            "25",
+            "-i",
+            str(prepared),
+            "-t",
+            "2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-an",
+            str(target),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            _, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            raise RuntimeError("图片转码超时。") from None
+        if process.returncode != 0 or not target.exists() or target.stat().st_size == 0:
+            detail = stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"图片转码失败：{detail or 'ffmpeg 未生成有效输出'}")
+    finally:
+        prepared.unlink(missing_ok=True)
 
 
 @app.post("/api/avatar")
@@ -1639,35 +1609,32 @@ async def upload_avatar(
         raise HTTPException(status_code=422, detail=str(error)) from error
     original = Path(filename).name
     suffix = Path(original).suffix.lower()
-    allowed_suffixes = (
-        ALLOWED_IMAGE_SUFFIXES if selected == "image" else ALLOWED_VIDEO_SUFFIXES
-    )
+    is_photo = suffix in ALLOWED_IMAGE_SUFFIXES
+    allowed_suffixes = ALLOWED_IMAGE_SUFFIXES | ALLOWED_VIDEO_SUFFIXES
     if suffix not in allowed_suffixes:
-        detail = (
-            "图片驱动仅支持 JPG、PNG 或 WebP 图片。"
-            if selected == "image"
-            else "视频驱动仅支持 MP4、MOV、M4V 或 WebM 视频。"
-        )
         raise HTTPException(
             status_code=415,
-            detail=detail,
+            detail="支持 MP4、MOV、M4V、WebM 视频，或 JPG、PNG、WebP 单张图片。",
         )
 
     stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(original).stem).strip("-") or "avatar"
-    target_suffix = ".png" if selected == "image" else ".mp4"
-    target = INPUT_ROOT / (
-        f"{selected}-{stem[:40]}-{uuid.uuid4().hex[:8]}{target_suffix}"
-    )
+    if selected == "image":
+        target = INPUT_ROOT / f"image-{stem[:40]}-{uuid.uuid4().hex[:8]}.png"
+    elif is_photo:
+        # photo- 前缀告知 Ditto worker 自动切换为单图驱动（带自然头部微动与眨眼）
+        target = INPUT_ROOT / f"photo-{stem[:40]}-{uuid.uuid4().hex[:8]}.mp4"
+    else:
+        target = INPUT_ROOT / f"{selected}-{stem[:40]}-{uuid.uuid4().hex[:8]}.mp4"
     partial = target.with_suffix(target.suffix + ".upload")
     total = 0
     material_saved = False
-    maximum_bytes = MAX_AVATAR_IMAGE_BYTES if selected == "image" else MAX_AVATAR_BYTES
+    maximum_bytes = MAX_AVATAR_IMAGE_BYTES if is_photo else MAX_AVATAR_BYTES
     try:
         with partial.open("wb") as output:
             async for chunk in request.stream():
                 total += len(chunk)
                 if total > maximum_bytes:
-                    maximum_label = "20MB" if selected == "image" else "2GB"
+                    maximum_label = "20MB" if is_photo else "2GB"
                     raise HTTPException(
                         status_code=413,
                         detail=f"素材不能超过 {maximum_label}。",
@@ -1678,6 +1645,8 @@ async def upload_avatar(
         try:
             if selected == "image":
                 await asyncio.to_thread(normalize_liveact_image, partial, target)
+            elif is_photo:
+                await normalize_image_to_avatar_video(partial, target)
             else:
                 await normalize_heygem_video(partial, target)
             material_saved = True
@@ -1690,19 +1659,34 @@ async def upload_avatar(
             target.unlink()
 
     state = read_state()
-    avatars = state.setdefault("avatars", {})
-    avatars[selected] = {"filename": target.name, "original_name": original}
+    cid = active_character_id()
+    profiles = state.setdefault("character_profiles", {})
+    prof = profiles.setdefault(cid, {})
+    prof_avatars = prof.setdefault("avatars", {})
+    prof_avatars[selected] = {"filename": target.name, "original_name": original}
+    # 上传单张照片作为角色影像时，自动同步设为当前角色的待机画面，省去重复上传
+    if is_photo and selected == "video":
+        prof["idle_video"] = {"filename": target.name, "original_name": original}
+    if cid == "xiaoman":
+        avatars = state.setdefault("avatars", {})
+        avatars[selected] = {"filename": target.name, "original_name": original}
+        if selected == "video":
+            state["avatar"] = target.name
+            state["original_name"] = original
+            if is_photo:
+                state["idle_video"] = {"filename": target.name, "original_name": original}
     state["avatar_driver"] = selected
-    if selected == "video":
-        state["avatar"] = target.name
-        state["original_name"] = original
     write_state(state)
     schedule_avatar_appearance_refresh(target)
-    return {
+    resp_payload: dict[str, Any] = {
         "ok": True,
         "driver": selected,
+        "isPhoto": is_photo,
         "avatar": avatar_payload(selected),
     }
+    if is_photo and selected == "video":
+        resp_payload["idleVideo"] = idle_video_payload()
+    return resp_payload
 
 
 @app.post("/api/idle-video")
@@ -1712,28 +1696,37 @@ async def upload_idle_video(
 ) -> dict[str, Any]:
     original = Path(filename).name
     suffix = Path(original).suffix.lower()
-    if suffix not in ALLOWED_VIDEO_SUFFIXES:
+    is_photo = suffix in ALLOWED_IMAGE_SUFFIXES
+    if suffix not in (ALLOWED_VIDEO_SUFFIXES | ALLOWED_IMAGE_SUFFIXES):
         raise HTTPException(
             status_code=415,
-            detail="待机视频仅支持 MP4、MOV、M4V 或 WebM。",
+            detail="待机影像支持 MP4、MOV、M4V、WebM 视频，或 JPG、PNG、WebP 图片。",
         )
 
     stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(original).stem).strip("-") or "idle"
-    target = INPUT_ROOT / f"idle-{stem[:40]}-{uuid.uuid4().hex[:8]}.mp4"
+    prefix = "idle-photo" if is_photo else "idle"
+    target = INPUT_ROOT / f"{prefix}-{stem[:40]}-{uuid.uuid4().hex[:8]}.mp4"
     partial = target.with_suffix(".mp4.upload")
     total = 0
     material_saved = False
+    maximum_bytes = MAX_AVATAR_IMAGE_BYTES if is_photo else MAX_AVATAR_BYTES
     try:
         with partial.open("wb") as output:
             async for chunk in request.stream():
                 total += len(chunk)
-                if total > MAX_AVATAR_BYTES:
-                    raise HTTPException(status_code=413, detail="待机视频不能超过 2GB。")
+                if total > maximum_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"待机素材不能超过 {'20MB' if is_photo else '2GB'}。",
+                    )
                 output.write(chunk)
         if total == 0:
-            raise HTTPException(status_code=400, detail="上传的待机视频为空。")
+            raise HTTPException(status_code=400, detail="上传的待机素材为空。")
         try:
-            await normalize_heygem_video(partial, target)
+            if is_photo:
+                await normalize_image_to_avatar_video(partial, target)
+            else:
+                await normalize_heygem_video(partial, target)
             material_saved = True
         except RuntimeError as error:
             raise HTTPException(status_code=415, detail=str(error)) from error
@@ -1744,10 +1737,18 @@ async def upload_idle_video(
             target.unlink()
 
     state = read_state()
-    state["idle_video"] = {
+    cid = active_character_id()
+    profiles = state.setdefault("character_profiles", {})
+    prof = profiles.setdefault(cid, {})
+    prof["idle_video"] = {
         "filename": target.name,
         "original_name": original,
     }
+    if cid == "xiaoman":
+        state["idle_video"] = {
+            "filename": target.name,
+            "original_name": original,
+        }
     write_state(state)
     return {"ok": True, "idleVideo": idle_video_payload()}
 
@@ -1982,17 +1983,20 @@ def resolve_heygem_result(task_code: str, reported: str | None) -> Path | None:
 
 async def wait_for_stable_file(path: Path, timeout: float = 30.0) -> bool:
     deadline = asyncio.get_running_loop().time() + timeout
-    interval = 0.08 if STREAM_SEGMENTS else 0.25
-    required_checks = 1 if STREAM_SEGMENTS else 2
+    interval = 0.06
+    required_checks = 1
     previous_size = -1
     stable_checks = 0
     while asyncio.get_running_loop().time() < deadline:
         if path.exists():
             size = path.stat().st_size
-            stable_checks = stable_checks + 1 if size == previous_size and size > 0 else 0
+            if size > 0 and (required_checks == 1 or size == previous_size):
+                stable_checks += 1
+                if stable_checks >= required_checks:
+                    return True
+            else:
+                stable_checks = 0
             previous_size = size
-            if stable_checks >= required_checks:
-                return True
         await asyncio.sleep(interval)
     return False
 
@@ -2052,7 +2056,7 @@ async def render_heygem_lipsync(
             "watermark_switch": 0,
             "pn": 0,
         }
-        poll_interval = 0.12 if STREAM_SEGMENTS else 0.4
+        poll_interval = 0.12
         try:
             async with httpx.AsyncClient(timeout=30) as client:
                 if STREAM_SEGMENTS:
@@ -2404,7 +2408,11 @@ async def update_lipsync_enabled(request: Request) -> dict[str, Any]:
     enabled = bool(payload.get("enabled", True))
     persist_lipsync_enabled(enabled)
     logger.info("数字人开关 -> %s", "开" if enabled else "关")
-    asyncio.create_task(_sync_lipsync_engine_memory(enabled))
+    if not enabled:
+        # 关闭时立即同步完成子进程终止（<50ms），接口返回时显存即已彻底归零
+        await _sync_lipsync_engine_memory(False)
+    else:
+        asyncio.create_task(_sync_lipsync_engine_memory(True))
     return {"ok": True, "enabled": enabled}
 
 
@@ -2524,7 +2532,7 @@ async def chat_socket(client: WebSocket) -> None:
 
     # 新会话开始：把当前等级定格，并让下一次请求带上一句"你们处到哪一步了"。
     # 注意它走的是 prompt 前缀不是人设——人设一变 DSH 就重启，记忆会跟着没。
-    affinity.begin_session()
+    current_affinity().begin_session()
     mark_affinity_opening()
 
     send_lock = asyncio.Lock()
@@ -2625,22 +2633,28 @@ async def chat_socket(client: WebSocket) -> None:
                         sentence_flush_task.cancel()
                     sentence_flush_task = None
 
-                def dispatch_segment(pcm: bytes, text: str, final: bool) -> None:
+                def dispatch_segment(
+                    pcm: bytes,
+                    text: str,
+                    final: bool,
+                    explicit_segment: int | None = None,
+                ) -> None:
                     """把一段完整标点句的音频丢去渲染口型，不阻塞音频流继续往下收。"""
                     nonlocal segment_index
                     if not pcm:
                         return
+                    seg = segment_index if explicit_segment is None else explicit_segment
                     turn_id = uuid.uuid4().hex
                     audio_path = save_response_audio(pcm, turn_id)
                     task = asyncio.create_task(
                         render_selected_lipsync(
                             audio_path, text, notify,
-                            segment=segment_index, final=final,
+                            segment=seg, final=final,
                         )
                     )
                     render_tasks.add(task)
                     task.add_done_callback(render_tasks.discard)
-                    segment_index += 1
+                    segment_index = seg + 1
 
                 def schedule_sentence_flush() -> None:
                     nonlocal sentence_flush_task
@@ -2682,13 +2696,16 @@ async def chat_socket(client: WebSocket) -> None:
                     if event_type == "response.done":
                         cancel_sentence_flush()
                     if event_type == "response.done" and response_audio:
+                        seg = segment_index if STREAM_SEGMENTS else 0
                         dispatch_segment(
                             bytes(response_audio),
                             "".join(transcript_parts).strip(),
                             final=True,
+                            explicit_segment=seg,
                         )
                         response_audio = bytearray()
                         transcript_parts = []
+                        segment_index = 0
                     elif event_type == "response.done" and segment_index > 0:
                         # 前面分段已经把全部音频发出去了，告知前端最后一个有效段号
                         await notify(
@@ -2697,16 +2714,18 @@ async def chat_socket(client: WebSocket) -> None:
                                 "last_segment": segment_index - 1,
                             }
                         )
+                        segment_index = 0
                     elif event_type == "response.done":
                         await notify(
                             {
                                 "type": "lipsync.skipped",
-                                "segment": segment_index,
+                                "segment": 0,
                                 "final": True,
                                 "engine": current_avatar_driver(),
                                 "reason": "本轮没有收到可用于口型的声音。",
                             }
                         )
+                        segment_index = 0
 
             await run_bidirectional(browser_to_realtime(), realtime_to_browser())
     except WebSocketDisconnect:

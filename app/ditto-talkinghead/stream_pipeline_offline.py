@@ -82,6 +82,8 @@ class StreamSDK:
         # -- avatar_registrar: template cfg --
         self.max_size = kwargs.get("max_size", 1920)
         self.template_n_frames = kwargs.get("template_n_frames", -1)
+        self.frame_offset = int(kwargs.get("frame_offset", 0))
+        self.last_generated_frames = 0
 
         # -- avatar_registrar: crop cfg --
         self.crop_scale = kwargs.get("crop_scale", 2.3)
@@ -379,7 +381,7 @@ class StreamSDK:
 
             aud_feat = item
 
-            aud_cond_all = self.condition_handler(aud_feat, 0)
+            aud_cond_all = self.condition_handler(aud_feat, self.frame_offset)
             seq_frames = self.audio2motion.seq_frames
             valid_clip_len = self.audio2motion.valid_clip_len
             num_frames = len(aud_cond_all)
@@ -403,7 +405,7 @@ class StreamSDK:
 
             gen_frame_idx = 0
             for x_d_info in x_d_info_list:
-                frame_idx = _mirror_index(gen_frame_idx, self.source_info_frames)
+                frame_idx = _mirror_index(self.frame_offset + gen_frame_idx, self.source_info_frames)
                 ctrl_kwargs = self._get_ctrl_info(gen_frame_idx)
 
                 while not self.stop_event.is_set():
@@ -414,6 +416,7 @@ class StreamSDK:
                         continue
                 gen_frame_idx += 1
 
+            self.last_generated_frames = gen_frame_idx
             break
 
         self.motion_stitch_queue.put(None)

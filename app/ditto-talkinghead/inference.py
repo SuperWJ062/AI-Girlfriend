@@ -56,7 +56,7 @@ def run(SDK: StreamSDK, audio_path: str, source_path: str, output_path: str, mor
         SDK.audio2motion_queue.put(aud_feat)
     SDK.close()
 
-    cmd = f'ffmpeg -loglevel error -y -i "{SDK.tmp_output_path}" -i "{audio_path}" -map 0:v -map 1:a -c:v copy -c:a aac "{output_path}"'
+    cmd = f'ffmpeg -loglevel error -y -i "{SDK.tmp_output_path}" -i "{audio_path}" -map 0:v -map 1:a -c:v copy -c:a aac -movflags +faststart "{output_path}"'
     print(cmd)
     os.system(cmd)
 

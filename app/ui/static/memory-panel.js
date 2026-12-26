@@ -47,6 +47,7 @@
   get('cancelMemoryEdit').onclick = clear;
   get('refreshMemory').onclick = refresh;
   get('settingsButton').addEventListener('click', refresh);
+  window.addEventListener('character-changed', refresh);
   get('memoryForm').onsubmit = async (event) => {
     event.preventDefault();
     try {

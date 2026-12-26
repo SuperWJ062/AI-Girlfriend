@@ -39,7 +39,7 @@ from typing import Any
 
 # ── 计分 ────────────────────────────────────────────────────
 TURN_POINTS = 1.0          # 每轮对话
-DAILY_TURN_CAP = 40.0      # 单日靠聊天最多拿这么多
+DAILY_TURN_CAP: float | None = None  # 已取消单日封顶：聊多少轮涨多少分
 DAY_POINTS = 15.0          # 每个"来过的日子"额外给
 MAX_TRACKED_DAYS = 400     # 日期表只留最近这些天，不让文件无限长
 
@@ -148,8 +148,11 @@ class Affinity:
             else:
                 earned_today = float(data.get("earned_today", 0.0))
 
-            # 聊天分，单日封顶
-            if earned_today < DAILY_TURN_CAP:
+            # 聊天分：取消单日封顶（DAILY_TURN_CAP 为 None 时不设上限）
+            if DAILY_TURN_CAP is None:
+                points += TURN_POINTS
+                earned_today += TURN_POINTS
+            elif earned_today < DAILY_TURN_CAP:
                 gain = min(TURN_POINTS, DAILY_TURN_CAP - earned_today)
                 points += gain
                 earned_today += gain
@@ -165,7 +168,21 @@ class Affinity:
                     "last_talked": now,
                 }
             )
-            data.setdefault("snapshot", self._make_snapshot(data))
+            # 每轮实时同步快照，升级后下一句即刻生效，不再滞后到"下次打开"
+            data["snapshot"] = self._make_snapshot(data)
+            self._write(data)
+            return _public(data)
+
+    # ── 手动设置等级：在设置里自由切换 ────────────────────
+    def set_level(self, level: int) -> dict[str, Any]:
+        """将亲近度手动调整到指定等级，并立即刷新当前会话快照。"""
+        if not isinstance(level, int) or level < 0 or level >= len(LEVELS):
+            raise ValueError(f"无效的亲近度等级：{level}")
+        with _lock:
+            data = self._read()
+            threshold = float(LEVELS[level][0])
+            data["points"] = threshold
+            data["snapshot"] = self._make_snapshot(data)
             self._write(data)
             return _public(data)
 
@@ -199,42 +216,27 @@ class Affinity:
             return _public(self._read())
 
     def opening_context(self) -> str:
-        """新会话开场时塞给她的一段上下文。
-
-        **不能放进人设。** 人设是 DSH 的启动参数，进了启动签名：改一个字就要
-        重启子进程、开新会话、记忆清零。而这段话里有"聊过 N 轮"，N 每轮都在涨，
-        放人设里等于每次刷新页面都把她的记忆抹一次（实测：桥接活了 73 分钟，
-        DSH 被自己重启了 6 次，全是这个原因）。
-
-        放在 prompt 前缀就没事：prompt 爱怎么变怎么变，不碰签名，
-        同一个会话可以一直聊下去。
-        """
+        """每轮附带的当前亲近阶段指令（走 envelope，不碰人设签名、不清空记忆）。"""
         with _lock:
             data = self._read()
-            snapshot = data.get("snapshot")
-            if not isinstance(snapshot, dict):
-                snapshot = self._make_snapshot(data)
+            points = float(data.get("points", 0.0))
+            index = level_for(points)
+            days = len(data.get("days", []) or [])
+            turns = int(data.get("turns", 0))
 
-        index = int(snapshot.get("level", 0))
         index = max(0, min(index, len(LEVELS) - 1))
         _threshold, name, behaviour = LEVELS[index]
-        days = int(snapshot.get("days", 0))
-        turns = int(snapshot.get("turns", 0))
 
         if turns <= 0:
-            met = "你们是第一次说话。"
+            met = "你们刚开启对话。"
         elif days <= 1:
-            met = f"你们今天刚认识，已经聊了 {turns} 轮。"
+            met = f"你们今天已经聊了 {turns} 轮。"
         else:
-            met = f"你们认识 {days} 天了，一共聊过 {turns} 轮。"
+            met = f"你们认识 {days} 天，一共聊过 {turns} 轮。"
 
         return (
-            "【背景，不是他说的话】\n"
-            f"{met}现在的亲近程度是「{name}」。\n"
-            f"{behaviour}\n"
-            "这段只用来定调子：不要回应它，不要复述它，不要报这些数字，"
-            "也不要提到「好感度」「等级」这类词——让它自然体现在语气和用词里。\n"
-            "【以上是背景。下面才是他说的话】\n"
+            f"当前亲近阶段：「{name}」（第 {index + 1}/{len(LEVELS)} 档）。{met}\n"
+            f"本阶段表现要求：{behaviour}"
         )
 
 
@@ -273,9 +275,13 @@ def _public(data: dict[str, Any]) -> dict[str, Any]:
         "days": len(data.get("days", []) or []),
         "earnedToday": round(earned_today, 1),
         "dailyTurnCap": DAILY_TURN_CAP,
-        "dailyCapReached": earned_today >= DAILY_TURN_CAP,
+        "dailyCapReached": False if DAILY_TURN_CAP is None else earned_today >= DAILY_TURN_CAP,
         # 人设里当前生效的等级。比 level 低说明刚升级、还没重开过，
         # 前端可以提示一句"下次打开生效"。
         "personaLevel": snapshot_level,
         "personaName": LEVELS[max(0, min(snapshot_level, len(LEVELS) - 1))][1],
+        "levels": [
+            {"level": i, "name": lv_name, "threshold": lv_threshold, "description": lv_desc}
+            for i, (lv_threshold, lv_name, lv_desc) in enumerate(LEVELS)
+        ],
     }

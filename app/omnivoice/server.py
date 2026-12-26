@@ -31,6 +31,7 @@ import argparse
 import io
 import logging
 import os
+import re
 import threading
 import time
 import wave
@@ -53,6 +54,9 @@ app = FastAPI(title="OmniVoice sidecar")
 
 _model = None
 _model_lock = threading.Lock()
+_prompt_cache: dict[tuple[str, int, str], object] = {}
+_prompt_cache_lock = threading.Lock()
+_num_step: int = int(os.getenv("OMNIVOICE_NUM_STEP", "16"))
 _voices_dir: Path
 _model_dir: Path
 _default_voice: str
@@ -128,6 +132,42 @@ def _resolve_voice(name: str | None) -> tuple[Path, str]:
     return audio, ref_text
 
 
+def _split_clauses(text: str) -> list[str]:
+    """按中文逗号/分号拆分较长句子的子句，供 OmniVoice Batch 并行合成，彻底避免跨逗号错断连读。"""
+    s = (text or "").strip()
+    if len(s) < 10:
+        return [s] if s else []
+    parts = re.split(r"([，；;])", s)
+    raw_clauses: list[str] = []
+    buf = ""
+    for part in parts:
+        if not part:
+            continue
+        buf += part
+        if part in ("，", "；", ";"):
+            if buf.strip():
+                raw_clauses.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        raw_clauses.append(buf.strip())
+    if len(raw_clauses) <= 1:
+        return [s]
+
+    # 过短的子句（有效字符 < 3，如“嗯，”“那，”）并回相邻句，避免单字语调失真
+    def _content_len(clause: str) -> int:
+        return len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", clause))
+
+    merged: list[str] = []
+    for clause in raw_clauses:
+        if merged and _content_len(clause) < 3:
+            merged[-1] += clause
+        elif merged and _content_len(merged[-1]) < 3:
+            merged[-1] += clause
+        else:
+            merged.append(clause)
+    return merged if len(merged) > 1 else [s]
+
+
 def _to_wav_bytes(pcm: np.ndarray, sr: int = PIPELINE_SR) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -144,10 +184,37 @@ class TTSRequest(BaseModel):
     speed: float | None = None
 
 
+def _get_voice_clone_prompt(model, ref_audio: Path, ref_text: str):
+    """按参考音频路径 + 修改时间 + 逐字文本缓存 VoiceClonePrompt，避免每句重复编码参考音频。"""
+    mtime_ns = ref_audio.stat().st_mtime_ns
+    cache_key = (str(ref_audio), mtime_ns, ref_text)
+    with _prompt_cache_lock:
+        cached = _prompt_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    t0 = time.time()
+    prompt = model.create_voice_clone_prompt(
+        ref_audio=str(ref_audio),
+        ref_text=ref_text or None,
+    )
+    with _prompt_cache_lock:
+        _prompt_cache[cache_key] = prompt
+    logger.info("cached voice_clone_prompt for %s in %.2fs", ref_audio.parent.name, time.time() - t0)
+    return prompt
+
+
 @app.on_event("startup")
 def _warmup_model() -> None:
-    # 启动时后台预加载 OmniVoice，避免第一轮对话生成完文字后干等 6 秒加载模型
-    threading.Thread(target=_load_model, name="omnivoice-warmup", daemon=True).start()
+    def _run() -> None:
+        try:
+            model = _load_model()
+            ref_audio, ref_text = _resolve_voice(None)
+            _get_voice_clone_prompt(model, ref_audio, ref_text)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("OmniVoice 预热未完全完成：%s", exc)
+
+    # 启动时后台预加载 OmniVoice 与默认音色特征，避免第一轮对话干等
+    threading.Thread(target=_run, name="omnivoice-warmup", daemon=True).start()
 
 
 @app.get("/health")
@@ -196,17 +263,36 @@ def tts(req: TTSRequest) -> Response:
 
     ref_audio, ref_text = _resolve_voice(req.voice)
     model = _load_model()
+    voice_prompt = _get_voice_clone_prompt(model, ref_audio, ref_text)
 
     # speed：1.0 是模型默认语速，OmniVoice 默认偏快，陪聊场景 0.75~0.9 更自然
     speed = req.speed if req.speed is not None else _default_speed
-    gen_kwargs = {"text": text, "ref_audio": str(ref_audio), "ref_text": ref_text}
+    clauses = _split_clauses(text)
+    gen_kwargs = {
+        "text": clauses if len(clauses) > 1 else clauses[0],
+        "language": "zh",
+        "voice_clone_prompt": voice_prompt,
+        "num_step": _num_step,
+    }
     if speed is not None:
         gen_kwargs["speed"] = float(speed)
 
     t0 = time.time()
-    audio = np.asarray(model.generate(**gen_kwargs)[0], dtype=np.float32).flatten()
-
+    generated = model.generate(**gen_kwargs)
     native_sr = int(getattr(model, "sampling_rate", 24000) or 24000)
+    if len(generated) > 1:
+        pause = np.zeros(int(native_sr * 0.14), dtype=np.float32)
+        pieces: list[np.ndarray] = []
+        for idx, chunk in enumerate(generated):
+            arr = np.asarray(chunk, dtype=np.float32).flatten()
+            if arr.size > 0:
+                pieces.append(arr)
+                if idx < len(generated) - 1:
+                    pieces.append(pause)
+        audio = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
+    else:
+        audio = np.asarray(generated[0], dtype=np.float32).flatten()
+
     if native_sr != PIPELINE_SR:
         from scipy.signal import resample_poly
 

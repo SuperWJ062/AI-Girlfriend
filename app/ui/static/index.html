@@ -23,6 +23,11 @@
     <span class="presence" id="presenceState" data-tone="listen">
       <i aria-hidden="true"></i><span>连接中</span>
     </span>
+    <button class="ghost-button" id="muteButton" type="button" aria-pressed="false" aria-label="静音" title="切换静音">
+      <svg class="icon-sound-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.8 5.8a9 9 0 0 1 0 12.4"/></svg>
+      <svg class="icon-sound-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M22 9l-6 6M16 9l6 6"/></svg>
+      <span>声音</span>
+    </button>
     <button class="ghost-button" id="settingsButton" type="button" aria-label="设置">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 3.6v2.1M12 18.3v2.1M3.6 12h2.1M18.3 12h2.1M6.1 6.1l1.5 1.5M16.4 16.4l1.5 1.5M17.9 6.1l-1.5 1.5M7.6 16.4l-1.5 1.5"/></svg>
       <span>设置</span>
@@ -110,7 +115,7 @@
   <!-- 右：影像。出血到画面边缘 -->
   <section class="stage" aria-label="影像">
     <div class="stage-frame">
-      <video id="avatarVideo" class="film idle" playsinline muted loop preload="auto"></video>
+      <video id="avatarVideo" class="film idle" autoplay playsinline muted loop preload="auto"></video>
       <video id="resultVideo" class="film reply" playsinline preload="auto"></video>
       <video id="resultVideoB" class="film reply" playsinline preload="auto"></video>
 
@@ -152,13 +157,13 @@
         <h3>角色影像</h3>
         <span class="block-meta" id="avatarName">未设置</span>
       </div>
-      <p class="block-note">对话时用它生成口型。建议五到十五秒、正脸、少遮挡、光线明亮。</p>
+      <p class="block-note">对话时用它生成口型。支持 5~15 秒正脸视频，或直接上传单张正脸清晰照片。</p>
       <label class="drop" for="avatarInput">
-        <input id="avatarInput" type="file" accept="video/mp4,video/quicktime,video/webm" hidden />
+        <input id="avatarInput" type="file" accept="video/mp4,video/quicktime,video/webm,image/jpeg,image/png,image/webp" hidden />
         <span class="drop-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M12 16V4M7.5 8.5L12 4l4.5 4.5M4 16v3.5h16V16"/></svg>
         </span>
-        <b>替换角色影像</b>
+        <b>替换角色影像（视频 / 图片）</b>
         <span class="drop-progress"><i id="uploadProgress"></i></span>
       </label>
     </section>
@@ -169,13 +174,13 @@
         <h3>待机影像</h3>
         <span class="block-meta" id="idleVideoName">未设置</span>
       </div>
-      <p class="block-note">她不说话时循环播放。挑一段嘴部安静的，切换才不突兀。</p>
+      <p class="block-note">她不说话时显示。支持循环视频或单张照片（上传角色照片时会自动同步）。</p>
       <label class="drop compact" for="idleVideoInput">
-        <input id="idleVideoInput" type="file" accept="video/mp4,video/quicktime,video/webm" hidden />
+        <input id="idleVideoInput" type="file" accept="video/mp4,video/quicktime,video/webm,image/jpeg,image/png,image/webp" hidden />
         <span class="drop-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24"><path d="M12 16V4M7.5 8.5L12 4l4.5 4.5M4 16v3.5h16V16"/></svg>
         </span>
-        <b>替换待机影像</b>
+        <b>替换待机影像（视频 / 图片）</b>
         <span class="drop-progress"><i id="idleUploadProgress"></i></span>
       </label>
     </section>
@@ -227,18 +232,48 @@
       </form>
     </section>
 
-    <!-- 人格 -->
+    <!-- 亲近度 -->
     <section class="block">
       <div class="block-head">
-        <h3>人格</h3>
+        <h3>亲近度</h3>
+        <span class="block-meta" id="affinitySettingMeta">初识</span>
+      </div>
+      <p class="block-note">手动切换你们当前的亲近阶段，切换后下一句立即生效。</p>
+      <div class="affinity-levels" id="affinityLevelList" role="radiogroup" aria-label="亲近度等级"></div>
+      <p class="block-note affinity-level-desc" id="affinityLevelDesc"></p>
+    </section>
+
+    <!-- 角色与人格 -->
+    <section class="block">
+      <div class="block-head">
+        <h3>角色与人格</h3>
         <span class="block-meta" id="systemPromptStatus">已同步</span>
       </div>
-      <p class="block-note">她是谁、怎么说话。保存后下一句生效。</p>
-      <textarea id="systemPromptInput" rows="8" spellcheck="false"
-        placeholder="你是……&#10;说话风格：……&#10;不要使用 Markdown、列表或表情符号。"></textarea>
-      <div class="block-foot">
-        <span class="counter" id="systemPromptCount">0 字</span>
-        <button class="solid-button" id="saveSystemPrompt" type="button">保存人格</button>
+      <p class="block-note">每个角色保存独立的人格提示词，可自由新建、切换或编辑，启用后下一句立即生效。</p>
+
+      <div class="provider-list" id="characterList"></div>
+
+      <div class="provider-add">
+        <button class="dashed-button" id="addCharacter" type="button">＋ 新建角色</button>
+      </div>
+
+      <div class="character-editor" id="characterEditor">
+        <label class="field">
+          <span id="characterEditorTitle">编辑角色</span>
+          <input id="characterNameInput" type="text" autocomplete="off" maxlength="40" placeholder="角色名称，例如：高颖、苏晚" />
+        </label>
+        <label class="field">
+          <span>人格提示词</span>
+          <textarea id="systemPromptInput" rows="8" spellcheck="false"
+            placeholder="你是……&#10;说话风格：……&#10;不要使用 Markdown、列表或表情符号。"></textarea>
+        </label>
+        <div class="block-foot">
+          <span class="counter" id="systemPromptCount">0 字</span>
+          <div class="character-editor-actions">
+            <button class="quiet-button" id="cancelNewCharacter" type="button" hidden>取消</button>
+            <button class="solid-button" id="saveSystemPrompt" type="button">保存并启用</button>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -314,7 +349,11 @@
       </form>
       <div id="memoryResults" aria-live="polite"></div>
       <div class="block-head" style="margin-top:18px">
-        <span class="block-note">彻底忘掉重新开始：清空历史对话与好感度，不可恢复。</span>
+        <span class="block-note">打包导出角色、好感度与长期记忆（不含 API Key），方便迁移备份。</span>
+        <a class="quiet-button" id="exportBackup" href="/api/backup/export" download style="text-decoration:none">导出备份</a>
+      </div>
+      <div class="block-head" style="margin-top:12px">
+        <span class="block-note">彻底忘掉重新开始：清空当前角色的历史对话与好感度，不可恢复。</span>
         <button class="quiet-button" id="resetMemory" type="button">重置记忆</button>
       </div>
     </section>
@@ -350,6 +389,10 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+<script src="providers-panel.js"></script>
+<script src="characters-panel.js"></script>
+<script src="voices-panel.js"></script>
+<script src="affinity-panel.js"></script>
 <script src="app.js"></script>
 <script src="memory-panel.js"></script>
 </body>

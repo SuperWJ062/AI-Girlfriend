@@ -33,6 +33,7 @@ const elements = {
   llmProviderStatus: $("#llmProviderStatus"),
   llmServiceLabel: $("#llmServiceLabel"),
   messageInput: $("#messageInput"),
+  muteButton: $("#muteButton"),
   placeholderButton: $("#placeholderButton"),
   placeholderCopy: $("#placeholderCopy"),
   placeholderTitle: $("#placeholderTitle"),
@@ -58,6 +59,11 @@ const elements = {
   systemPromptInput: $("#systemPromptInput"),
   systemPromptStatus: $("#systemPromptStatus"),
   saveSystemPrompt: $("#saveSystemPrompt"),
+  characterList: $("#characterList"),
+  addCharacter: $("#addCharacter"),
+  characterEditorTitle: $("#characterEditorTitle"),
+  characterNameInput: $("#characterNameInput"),
+  cancelNewCharacter: $("#cancelNewCharacter"),
   toast: $("#toast"),
   turnLabel: $("#turnLabel"),
   uploadProgress: $("#uploadProgress"),
@@ -101,6 +107,9 @@ const elements = {
   bondFill: $("#bondFill"),
   bondNotches: $("#bondNotches"),
   bondMeta: $("#bondMeta"),
+  affinitySettingMeta: $("#affinitySettingMeta"),
+  affinityLevelList: $("#affinityLevelList"),
+  affinityLevelDesc: $("#affinityLevelDesc"),
 };
 
 const state = {
@@ -109,6 +118,8 @@ const state = {
   lipsyncEnabled: localStorage.getItem("lipsyncEnabled") !== "0",
   // 免提：麦克风一直开着，由服务端 VAD 断句，不用按住
   handsFree: localStorage.getItem("handsFree") === "1",
+  // 静音：同步静音数字人视频与纯对话语音
+  muted: localStorage.getItem("ag.muted") === "1",
   avatar: null,
   avatarDriver: "video",
   busy: false,
@@ -154,17 +165,44 @@ const state = {
 class PcmStreamPlayer {
   constructor() {
     this.context = null;
+    this.gainNode = null;
+    this.muted = false;
     this.cursor = 0;
+    this.turnStartAt = null;
+    this.lastEnqueueWall = 0;
+    this.segmentStartOffsets = [];
+    this.turnBuffers = [];
     this.sources = new Set();
   }
 
   async activate() {
     if (!this.context) {
       this.context = new AudioContext({ latencyHint: "interactive" });
+      this.gainNode = this.context.createGain();
+      this.gainNode.gain.value = this.muted ? 0 : 1;
+      this.gainNode.connect(this.context.destination);
     }
     if (this.context.state === "suspended") {
       await this.context.resume();
     }
+  }
+
+  setMuted(muted) {
+    this.muted = Boolean(muted);
+    if (this.gainNode) {
+      this.gainNode.gain.value = this.muted ? 0 : 1;
+    }
+  }
+
+  resetTurn() {
+    this.stop();
+    this.turnBuffers = [];
+    this.segmentStartOffsets = [];
+    this.lastEnqueueWall = 0;
+  }
+
+  hasRecordedTurn() {
+    return this.turnBuffers.length > 0;
   }
 
   async enqueue(base64Pcm) {
@@ -172,20 +210,78 @@ class PcmStreamPlayer {
     const bytes = Uint8Array.from(atob(base64Pcm), (character) => character.charCodeAt(0));
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const sampleCount = Math.floor(bytes.byteLength / 2);
+    if (sampleCount <= 0) return;
     const buffer = this.context.createBuffer(1, sampleCount, 16000);
     const channel = buffer.getChannelData(0);
     for (let index = 0; index < sampleCount; index += 1) {
       channel[index] = view.getInt16(index * 2, true) / 32768;
     }
 
+    const nowWall = performance.now();
+    const startAt = Math.max(this.context.currentTime + 0.025, this.cursor);
+    if (this.turnStartAt === null) {
+      this.turnStartAt = startAt;
+      this.segmentStartOffsets = [0];
+    } else if (nowWall - this.lastEnqueueWall > 260) {
+      // OmniVoice 逐句突发推流：块间间隔 > 260ms 即为下一句的精确音频起始偏移
+      this.segmentStartOffsets.push(Math.max(0, startAt - this.turnStartAt));
+    }
+    this.lastEnqueueWall = nowWall;
+
     const source = this.context.createBufferSource();
     source.buffer = buffer;
-    source.connect(this.context.destination);
-    const startAt = Math.max(this.context.currentTime + 0.025, this.cursor);
+    source.connect(this.gainNode || this.context.destination);
     source.start(startAt);
     this.cursor = startAt + buffer.duration;
+    this.turnBuffers.push(buffer);
     this.sources.add(source);
     source.addEventListener("ended", () => this.sources.delete(source), { once: true });
+  }
+
+  async replay() {
+    if (!this.turnBuffers.length) return false;
+    await this.activate();
+    this.stop();
+    const baseStart = this.context.currentTime + 0.03;
+    this.turnStartAt = baseStart;
+    let cursor = baseStart;
+    for (const buffer of this.turnBuffers) {
+      const source = this.context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(this.gainNode || this.context.destination);
+      source.start(cursor);
+      cursor += buffer.duration;
+      this.sources.add(source);
+      source.addEventListener("ended", () => this.sources.delete(source), { once: true });
+    }
+    this.cursor = cursor;
+    return true;
+  }
+
+  getProgress() {
+    if (!this.context || this.turnStartAt === null) {
+      return {
+        hasAudio: false,
+        started: false,
+        played: 0,
+        total: 0,
+        finished: false,
+        segmentStartOffsets: this.segmentStartOffsets,
+      };
+    }
+    const now = this.context.currentTime;
+    const total = Math.max(0.05, this.cursor - this.turnStartAt);
+    const played = Math.max(0, now - this.turnStartAt);
+    const started = now >= this.turnStartAt - 0.03;
+    const finished = this.sources.size === 0 && now >= this.cursor - 0.02;
+    return {
+      hasAudio: true,
+      started,
+      played,
+      total,
+      finished,
+      segmentStartOffsets: this.segmentStartOffsets,
+    };
   }
 
   stop() {
@@ -197,6 +293,7 @@ class PcmStreamPlayer {
       }
     }
     this.sources.clear();
+    this.turnStartAt = null;
     this.cursor = this.context?.currentTime || 0;
   }
 }
@@ -485,6 +582,7 @@ function applyStageFocus(focus) {
 
 function restoreIdleAvatar() {
   state.playbackRequest += 1;
+  elements.avatarVideo.classList.remove("underneath", "rendering");
   for (const video of [elements.resultVideo, elements.resultVideoB]) {
     if (!video) continue;
     video.pause();
@@ -492,7 +590,6 @@ function restoreIdleAvatar() {
   }
   const avatar = currentAvatar();
   const idleVideo = state.idleVideo;
-  elements.avatarVideo.classList.remove("rendering");
   // 待机用待机素材的焦点；没有待机素材就用角色素材的
   applyStageFocus(idleVideo?.focus || avatar?.focus);
   elements.avatarName.textContent = avatar?.name || "未选择";
@@ -524,7 +621,7 @@ function restoreIdleAvatar() {
   if (!elements.avatarVideo.src.includes(avatar.url)) {
     elements.avatarVideo.src = `${avatar.url}?v=${Date.now()}`;
   }
-  freezeAvatarOnFirstFrame(avatar.url);
+  playIdleVideo(avatar.url);
 }
 
 function updateAvatarDriverMode() {
@@ -587,322 +684,7 @@ function loadSystemPrompt(prompt) {
   updateSystemPromptCount();
 }
 
-// ── 语言模型：多提供方 ────────────────────────────────────
-// 参考 DSH 的做法：列出若干提供方，每个存自己的 Base URL / Key / 模型，
-// 点一个就切过去。密钥只在本机保存，界面上永远只显示"已保存"。
-// 三家提供方的地址和可选模型，抄自本机 DSH 的 settings.yaml（llm-pi-ai.providers），
-// 保证和你在 DSH 桌面端用的是同一套 id，不会出现"模型名写错上游报错"。
-const PROVIDER_PRESETS = [
-  {
-    id: "deepseek",
-    label: "DeepSeek",
-    baseUrl: "https://api.deepseek.com/v1",
-    models: [
-      // 这两个是 /models 实际返回的规范名。deepseek-v4-flash / deepseek-chat
-      // 只是能用的别名，不写进预设，免得哪天别名下线。
-      { id: "deepseek-flash",  name: "Flash（快）" },
-      { id: "deepseek-v4-pro", name: "V4 Pro（强）" },
-    ],
-  },
-  {
-    id: "kimi",
-    label: "Kimi",
-    baseUrl: "https://api.moonshot.cn/v1",
-    models: [
-      { id: "kimi-k3",   name: "Kimi K3" },
-      { id: "kimi-k2.5", name: "Kimi K2.5" },
-    ],
-  },
-  {
-    id: "glm",
-    label: "智谱 GLM",
-    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-    models: [
-      { id: "GLM-5.3-Flash", name: "GLM-5.3 Flash（快）" },
-      { id: "glm-5.3",       name: "GLM-5.3（强）" },
-    ],
-  },
-];
-
-let editingProviderId = null;   // null = 新建
-let editingIsCustom = false;
-
-function loadLlmProvider(config) {
-  const payload = config || {};
-  state.llmProvider = {
-    active: payload.active || "",
-    providers: Array.isArray(payload.providers) ? payload.providers : [],
-    presets: Array.isArray(payload.presets) ? payload.presets : [],
-  };
-  renderProviderList();
-  elements.llmModelPresets.replaceChildren(
-    ...state.llmProvider.presets.map((model) => {
-      const option = document.createElement("option");
-      option.value = model;
-      return option;
-    }),
-  );
-}
-
-function renderProviderList() {
-  const { providers = [], active } = state.llmProvider || {};
-  elements.providerList.replaceChildren(
-    ...providers.map((provider) => {
-      const row = document.createElement("div");
-      row.className = "provider-row" + (provider.id === active ? " active" : "");
-
-      const name = document.createElement("span");
-      name.className = "name";
-      name.textContent = provider.label;
-      row.append(name);
-
-      if (provider.custom) {
-        const tag = document.createElement("span");
-        tag.className = "tag";
-        tag.textContent = "自定义";
-        row.append(tag);
-      }
-
-      const dot = document.createElement("span");
-      dot.className = "dot" + (provider.hasApiKey ? " on" : "");
-      dot.title = provider.hasApiKey ? "已填写密钥" : "还没有密钥";
-      row.append(dot);
-
-      const grow = document.createElement("span");
-      grow.className = "grow";
-      row.append(grow);
-
-      if (provider.id !== active) {
-        const use = document.createElement("button");
-        use.type = "button";
-        use.textContent = "启用";
-        use.addEventListener("click", () => activateProvider(provider.id));
-        row.append(use);
-      }
-
-      const edit = document.createElement("button");
-      edit.type = "button";
-      edit.textContent = "编辑";
-      edit.addEventListener("click", () => openProviderEditor(provider, provider.custom));
-      row.append(edit);
-
-      if (providers.length > 1) {
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.className = "remove";
-        remove.textContent = "删除";
-        remove.addEventListener("click", () => removeProvider(provider.id));
-        row.append(remove);
-      }
-
-      return row;
-    }),
-  );
-
-  const current = providers.find((item) => item.id === active);
-  elements.llmProviderStatus.textContent = current
-    ? (current.hasApiKey ? `${current.label} · ${current.model}` : `${current.label} · 等待密钥`)
-    : "未配置";
-}
-
-/** 换提供方：自动填地址、刷新可选模型。自定义的则放开名称和地址让用户自己写。 */
-function selectPreset(presetId, keepModel) {
-  const preset = PROVIDER_PRESETS.find((item) => item.id === presetId);
-  editingProviderId = presetId;
-  editingIsCustom = !preset;
-
-  elements.providerKindField.hidden = false;
-  elements.providerKind.value = preset ? preset.id : "custom";
-  elements.providerLabelField.hidden = Boolean(preset);
-
-  if (preset) {
-    elements.providerLabel.value = preset.label;
-    elements.llmBaseUrl.value = preset.baseUrl;
-    elements.llmBaseUrl.readOnly = true;
-    // 模型变成下拉：只列这家真实存在的几个，避免手写出错
-    elements.llmModelSelect.hidden = false;
-    elements.llmModel.hidden = true;
-    elements.llmModelSelect.replaceChildren(
-      ...preset.models.map((model) => {
-        const option = document.createElement("option");
-        option.value = model.id;
-        option.textContent = `${model.name} · ${model.id}`;
-        return option;
-      }),
-    );
-    if (keepModel && preset.models.some((m) => m.id === keepModel)) {
-      elements.llmModelSelect.value = keepModel;
-    }
-  } else {
-    elements.llmBaseUrl.readOnly = false;
-    elements.llmModelSelect.hidden = true;
-    elements.llmModel.hidden = false;
-  }
-}
-
-function openProviderEditor(provider, custom) {
-  const preset = provider && PROVIDER_PRESETS.find((item) => item.id === provider.id);
-
-  if (!provider && !custom) {
-    // 「添加提供方」：默认落在第一个还没添加过的预设上
-    const used = new Set((state.llmProvider?.providers || []).map((item) => item.id));
-    const next = PROVIDER_PRESETS.find((item) => !used.has(item.id)) || PROVIDER_PRESETS[0];
-    selectPreset(next.id);
-  } else if (preset) {
-    selectPreset(preset.id, provider.model);
-    elements.llmBaseUrl.value = provider.baseUrl || preset.baseUrl;
-  } else {
-    // 自定义：名称、地址、模型都手填
-    selectPreset("custom");
-    editingProviderId = provider?.id || null;
-    elements.providerLabel.value = provider?.label || "";
-    elements.llmBaseUrl.value = provider?.baseUrl || "";
-    elements.llmModel.value = provider?.model || "";
-  }
-
-  elements.llmApiKey.value = "";
-  elements.llmApiKey.placeholder = provider?.hasApiKey ? "已保存，留空则保持不变" : "在这里填密钥";
-  elements.clearLlmApiKey.disabled = !provider?.hasApiKey;
-  elements.providerEditor.hidden = false;
-  elements.llmApiKey.focus();
-}
-
-function closeProviderEditor() {
-  elements.providerEditor.hidden = true;
-  editingProviderId = null;
-  editingIsCustom = false;
-}
-
-async function putProviders(body, successMessage) {
-  const response = await fetch("/api/llm-provider", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.detail || `HTTP ${response.status}`);
-  loadLlmProvider(payload.llmProvider);
-  if (state.config) state.config.llmProvider = payload.llmProvider;
-  await refreshStatus();
-  if (successMessage) showToast(successMessage);
-}
-
-async function activateProvider(id) {
-  try {
-    await putProviders({ action: "activate", id }, "已切换，下一轮生效。");
-  } catch (error) {
-    showToast(`切换失败：${error.message}`);
-  }
-}
-
-async function removeProvider(id) {
-  try {
-    await putProviders({ action: "remove", id }, "已删除。");
-  } catch (error) {
-    showToast(`删除失败：${error.message}`);
-  }
-}
-
-async function saveLlmProvider() {
-  const label = elements.providerLabel.value.trim();
-  const baseUrl = elements.llmBaseUrl.value.trim();
-  const model = elements.llmModelSelect.hidden
-    ? elements.llmModel.value.trim()
-    : elements.llmModelSelect.value;
-  const apiKey = elements.llmApiKey.value.trim();
-
-  if (editingIsCustom && !label) {
-    showToast("自定义提供方需要一个名称。");
-    elements.providerLabel.focus();
-    return;
-  }
-  if (!baseUrl || !model) {
-    showToast("Base URL 和模型都要填。");
-    return;
-  }
-  const existing = (state.llmProvider?.providers || []).find((item) => item.id === editingProviderId);
-  if (!apiKey && !existing?.hasApiKey) {
-    showToast("请先填写 API Key。");
-    elements.llmApiKey.focus();
-    return;
-  }
-
-  elements.saveLlmProvider.disabled = true;
-  elements.saveLlmProvider.textContent = "保存中";
-  try {
-    await putProviders(
-      {
-        action: "upsert",
-        id: editingProviderId,
-        label: label || undefined,
-        baseUrl,
-        model,
-        apiKey: apiKey || undefined,
-        custom: editingIsCustom,
-        activate: true,
-      },
-      "已保存并启用，下一轮生效。",
-    );
-    closeProviderEditor();
-  } catch (error) {
-    showToast(`保存失败：${error.message}`);
-  } finally {
-    elements.saveLlmProvider.disabled = false;
-    elements.saveLlmProvider.textContent = "保存并启用";
-  }
-}
-
-async function clearLlmApiKey() {
-  if (!editingProviderId) return;
-  try {
-    await putProviders({ action: "clear-key", id: editingProviderId }, "密钥已清除。");
-    closeProviderEditor();
-  } catch (error) {
-    showToast(`清除失败：${error.message}`);
-  }
-}
-
-async function saveSystemPrompt() {
-  const prompt = elements.systemPromptInput.value.trim();
-  if (prompt.length < 20) {
-    showToast("System Prompt 至少需要二十个字符。");
-    elements.systemPromptInput.focus();
-    return;
-  }
-
-  elements.saveSystemPrompt.disabled = true;
-  elements.saveSystemPrompt.textContent = "保存中";
-  elements.systemPromptStatus.textContent = "正在保存";
-
-  try {
-    const response = await fetch("/api/system-prompt", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt }),
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(payload.detail || `HTTP ${response.status}`);
-    }
-
-    loadSystemPrompt(payload.prompt);
-    if (state.config) state.config.systemPrompt = payload.prompt;
-    const sent = sendSocket({
-      type: "system.prompt.set",
-      prompt: payload.prompt,
-    });
-    elements.systemPromptStatus.textContent = sent ? "正在热更新" : "已保存";
-    if (!sent) {
-      showToast("人设已保存，下次连接时生效。");
-    }
-  } catch (error) {
-    elements.systemPromptStatus.textContent = "保存失败";
-    showToast(`人设保存失败：${error.message}`);
-  } finally {
-    elements.saveSystemPrompt.disabled = false;
-    elements.saveSystemPrompt.textContent = "保存并热更新";
-  }
-}
+// 语言模型多提供方与角色管理逻辑已分别拆至 providers-panel.js / characters-panel.js
 
 function scheduleSocketReconnect() {
   if (state.reconnectTimer !== null) return;
@@ -986,8 +768,10 @@ function ensureResponseOpen(event) {
   state.responseRawText = "";
   state.responseText = "";
   state.latestResultUrl = null;
-  audioPlayer.stop();
+  stopPureAudioSubtitleSync();
+  audioPlayer.resetTurn();
   elements.replayButton.classList.add("hidden");
+  beginSegmentTurn();
   beginAssistantTurn();
 }
 
@@ -996,6 +780,7 @@ async function handleRealtimeEvent(event) {
 
   if (type === "session.created") {
     setPresence("在线", "listen");
+    refreshAffinity();
     return;
   }
 
@@ -1012,7 +797,7 @@ async function handleRealtimeEvent(event) {
       expandDialogue();
       addHistory("user", transcript);
       setTurnLabel(`你刚刚说：“${transcript}”`, true);
-      setPresence("正在回应", "think");
+      setPresence("她正在想怎么回复你", "think");
     } else {
       clearVoiceResultTimeout();
       setPresence("在线", "listen");
@@ -1026,18 +811,18 @@ async function handleRealtimeEvent(event) {
   if (type === "response.created") {
     markVoiceTurnAnswered();
     ensureResponseOpen(event);
-    setPresence("正在回应", "think");
+    setPresence("她正在想怎么回复你", "think");
     return;
   }
 
   if (type === "response.output_audio.delta" || type === "response.audio.delta") {
     markVoiceTurnAnswered();
     ensureResponseOpen(event);
-    setPresence("正在说话", "voice");
+    setPresence(state.lipsyncEnabled ? "她正在想怎么回复你" : "正在说话", state.lipsyncEnabled ? "think" : "voice");
     // 开着数字人时声音跟着成片走，这里不放，否则会和视频里的声音重叠；
     // 关掉数字人（纯对话）就得靠这条流直接发声。
     if (!state.lipsyncEnabled && event.delta) {
-      audioPlayer.enqueue(event.delta).catch(() => {});
+      audioPlayer.enqueue(event.delta).then(() => startPureAudioSubtitleSync()).catch(() => {});
     }
     return;
   }
@@ -1056,7 +841,7 @@ async function handleRealtimeEvent(event) {
     state.responseParts.push(part);
     state.responseRawText = state.responseParts.join(" ");
     state.responseText = cleanAssistantText(state.responseRawText);
-    setAssistantText(state.responseText, false);
+    // 无论是否开启数字人，字幕均与音频播放进度严格同步，不提前剧透
     return;
   }
 
@@ -1066,25 +851,25 @@ async function handleRealtimeEvent(event) {
     if (state.responseText) addHistory("assistant", state.responseText);
     state.responseOpen = false;
     if (!state.lipsyncEnabled) {
-      // 纯对话：声音已经在播，这一轮到此为止
+      // 若纯对话本轮未收到音频流，兜底直接展示文字避免空白
+      if (!audioPlayer.getProgress().hasAudio && state.responseText) {
+        setAssistantText(state.responseText, false);
+      } else if (audioPlayer.hasRecordedTurn()) {
+        elements.replayButton.classList.remove("hidden");
+      }
       setPresence("在线", "listen");
       setBusy(false);
       maybeResumeHandsFree();
       return;
     }
-    setPresence("等待口型", "lipsync");
+    setPresence("她正在想怎么回复你", "think");
     settleDialogue();
     return;
   }
 
-  if (type === "response.created") {
-    // 新一轮开始：上一轮残留的片段作废，否则会串台
-    beginSegmentTurn();
-  }
-
   if (type === "lipsync.queued" || type === "heygem.queued") {
     if (!segmentState.turnActive) beginSegmentTurn();
-    setPresence("口型排队", "lipsync");
+    setPresence("她正在想怎么回复你", "think");
     elements.stageFrame.classList.add("is-rendering");
     elements.avatarVideo.classList.add("rendering");
     return;
@@ -1096,7 +881,7 @@ async function handleRealtimeEvent(event) {
     type === "heygem.started" ||
     type === "heygem.progress"
   ) {
-    setPresence("正在生成口型", "lipsync");
+    setPresence("她正在想怎么回复你", "think");
     return;
   }
 
@@ -1120,7 +905,7 @@ async function handleRealtimeEvent(event) {
     elements.replayButton.classList.remove("hidden");
 
     if (isFinal) {
-      setPresence("回放就绪", "listen");
+      setPresence("正在说话", "voice");
       setBusy(false);
       refreshStatus();
       maybeResumeHandsFree();
@@ -1130,6 +915,7 @@ async function handleRealtimeEvent(event) {
 
   if (type === "lipsync.skipped" || type === "heygem.skipped") {
     clearSegmentQueue();
+    if (state.responseText) setAssistantText(state.responseText, false);
     elements.stageFrame.classList.remove("is-rendering");
     elements.avatarVideo.classList.remove("rendering");
     setPresence("在线", "listen");
@@ -1141,6 +927,7 @@ async function handleRealtimeEvent(event) {
 
   if (type === "lipsync.error" || type === "heygem.error") {
     clearSegmentQueue();
+    if (state.responseText) setAssistantText(state.responseText, false);
     elements.stageFrame.classList.remove("is-rendering");
     elements.avatarVideo.classList.remove("rendering");
     setPresence("口型失败", "listen");
@@ -1172,9 +959,155 @@ const segmentState = {
   finalSegmentIndex: null,
   readyMap: new Map(), // segmentIndex -> { url, final }
   lastTurnUrls: [],
+  lastTurnSentences: [],
+  subtitleCleanup: null,
   waiterResolve: null,
   preloadedSlotUrl: ["", ""],
 };
+
+function splitSubtitleSentences(text) {
+  const clean = cleanAssistantText(text || "");
+  if (!clean) return [];
+  const matches = clean.match(/[^。！？!?…\n]+[。！？!?…]*|\S+/g);
+  return (matches || [clean]).map((s) => s.trim()).filter(Boolean);
+}
+
+let pureAudioSubtitleTimer = null;
+let pureAudioLastIndex = -1;
+
+function stopPureAudioSubtitleSync() {
+  if (pureAudioSubtitleTimer !== null) {
+    window.clearInterval(pureAudioSubtitleTimer);
+    pureAudioSubtitleTimer = null;
+  }
+  pureAudioLastIndex = -1;
+}
+
+function startPureAudioSubtitleSync({ isReplay = false } = {}) {
+  if (!isReplay && state.lipsyncEnabled) return;
+  if (pureAudioSubtitleTimer !== null) return;
+  pureAudioLastIndex = -1;
+  const tick = () => {
+    if (!isReplay && state.lipsyncEnabled) {
+      stopPureAudioSubtitleSync();
+      return;
+    }
+    const progress = audioPlayer.getProgress();
+    if (!progress.hasAudio) {
+      if (!state.responseOpen) stopPureAudioSubtitleSync();
+      return;
+    }
+    if (!progress.started) return;
+
+    const sentences = splitSubtitleSentences(state.responseText);
+    if (sentences.length) {
+      const offsets = progress.segmentStartOffsets || [];
+      let activeIdx = 0;
+
+      if (offsets.length >= 2 && offsets.length === sentences.length) {
+        // 音频分段数与句子数严格一致：直接按每句真实音频起始秒数精确切换
+        for (let i = 0; i < offsets.length; i += 1) {
+          if (progress.played >= offsets[i]) activeIdx = i;
+        }
+      } else if (!isReplay && state.responseOpen) {
+        // 仍在流式合成后续句子中：优先按已到达的音频段边界推进，绝不用变动中的 total 乱估
+        if (offsets.length >= 2) {
+          for (let i = 0; i < offsets.length; i += 1) {
+            if (progress.played >= offsets[i]) activeIdx = i;
+          }
+          activeIdx = Math.min(activeIdx, sentences.length - 1);
+        } else {
+          activeIdx = 0;
+        }
+      } else {
+        // 整轮音频已全部收齐（总时长锁定）：按每句字数权重映射到真实总时长
+        const weights = sentences.map((line) => Math.max(1, Array.from(line).length));
+        const totalWeight = weights.reduce((a, b) => a + b, 0);
+        const ratio = Math.min(1, Math.max(0, progress.played / progress.total));
+        let acc = 0;
+        for (let i = 0; i < weights.length; i += 1) {
+          if (ratio >= acc / totalWeight) activeIdx = i;
+          acc += weights[i];
+        }
+      }
+
+      if (activeIdx >= pureAudioLastIndex) {
+        pureAudioLastIndex = activeIdx;
+        showSubtitleLine(sentences[activeIdx]);
+      }
+    }
+
+    if (progress.finished && (isReplay || !state.responseOpen)) {
+      stopPureAudioSubtitleSync();
+    }
+  };
+  tick();
+  pureAudioSubtitleTimer = window.setInterval(tick, 80);
+}
+
+function clearSubtitleSync() {
+  stopPureAudioSubtitleSync();
+  if (typeof segmentState.subtitleCleanup === "function") {
+    segmentState.subtitleCleanup();
+    segmentState.subtitleCleanup = null;
+  }
+}
+
+function showSubtitleLine(text) {
+  if (!text) return;
+  if (elements.assistantText?.textContent === text) return;
+  setAssistantText(text, false);
+  if (elements.assistantText) {
+    elements.assistantText.style.animation = "none";
+    void elements.assistantText.offsetWidth;
+    elements.assistantText.style.removeProperty("animation");
+  }
+}
+
+function bindSubtitleForSegment(video, segIndex, isFinal, isWholeTurn = false) {
+  clearSubtitleSync();
+  const freshSentences = splitSubtitleSentences(state.responseText);
+  const sentences = freshSentences.length ? freshSentences : segmentState.lastTurnSentences;
+  if (!sentences.length) return;
+  segmentState.lastTurnSentences = sentences;
+
+  let lines = [];
+  if (isWholeTurn) {
+    lines = sentences.slice();
+  } else if (isFinal) {
+    lines = segIndex < sentences.length ? sentences.slice(segIndex) : [sentences[sentences.length - 1]];
+  } else {
+    lines = [sentences[Math.min(segIndex, sentences.length - 1)]];
+  }
+  lines = lines.filter(Boolean);
+  if (!lines.length) return;
+
+  showSubtitleLine(lines[0]);
+  if (lines.length === 1 || !video) return;
+
+  // 单段视频包含多句时，按字数权重映射到播放时间轴，说到哪句出哪句字幕
+  const weights = lines.map((line) => Math.max(1, Array.from(line).length));
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+  const thresholds = [];
+  let acc = 0;
+  for (let i = 0; i < weights.length; i += 1) {
+    thresholds.push(acc / totalWeight);
+    acc += weights[i];
+  }
+
+  const onTimeUpdate = () => {
+    const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    if (!duration) return;
+    const progress = Math.min(1, Math.max(0, video.currentTime / duration));
+    let activeIdx = 0;
+    for (let i = 0; i < thresholds.length; i += 1) {
+      if (progress >= thresholds[i]) activeIdx = i;
+    }
+    showSubtitleLine(lines[activeIdx]);
+  };
+  video.addEventListener("timeupdate", onTimeUpdate);
+  segmentState.subtitleCleanup = () => video.removeEventListener("timeupdate", onTimeUpdate);
+}
 
 function resultSlots() {
   return elements.resultVideoB
@@ -1191,6 +1124,7 @@ function wakeSegmentWaiter() {
 }
 
 function beginSegmentTurn() {
+  clearSubtitleSync();
   segmentState.turnId += 1;
   segmentState.turnActive = true;
   segmentState.nextExpectedIndex = 0;
@@ -1198,10 +1132,12 @@ function beginSegmentTurn() {
   segmentState.finalSegmentIndex = null;
   segmentState.readyMap.clear();
   segmentState.lastTurnUrls = [];
+  segmentState.lastTurnSentences = [];
   wakeSegmentWaiter();
 }
 
 function clearSegmentQueue() {
+  clearSubtitleSync();
   segmentState.turnId += 1;
   segmentState.turnActive = false;
   segmentState.nextExpectedIndex = 0;
@@ -1217,7 +1153,7 @@ function markSegmentTurnEnd(lastSegment) {
   } else {
     segmentState.turnActive = false;
   }
-  setPresence("回放就绪", "listen");
+  setPresence("正在说话", "voice");
   setBusy(false);
   refreshStatus();
   maybeResumeHandsFree();
@@ -1296,6 +1232,16 @@ async function drainSegmentQueue(turnId) {
         ) {
           break;
         }
+        // 兜底：若整轮只有单段 final 视频但服务端序号未从 0 开始，直接开播不等 45s 超时
+        if (
+          !playedAny &&
+          segmentState.finalSegmentIndex !== null &&
+          segmentState.readyMap.has(segmentState.finalSegmentIndex) &&
+          segmentState.readyMap.size === 1
+        ) {
+          segmentState.nextExpectedIndex = segmentState.finalSegmentIndex;
+          continue;
+        }
         // 下一段仍在渲染中：保持当前段尾帧覆盖在屏幕上，绝不闪回原始视频
         await waitForNextSegment(turnId);
         if (turnId !== segmentState.turnId) return;
@@ -1332,10 +1278,17 @@ async function drainSegmentQueue(turnId) {
       const ok = await playVideoInSlot(nextVideo, nextSlotIndex, entry.url, prevVideo, playedAny);
       if (turnId !== segmentState.turnId) return;
       if (ok) {
+        const wasFirstSegment = !playedAny;
         segmentState.activeSlotIndex = nextSlotIndex;
         playedAny = true;
+        const isLastSegment =
+          entry.final ||
+          (segmentState.finalSegmentIndex !== null &&
+            idx >= segmentState.finalSegmentIndex);
+        bindSubtitleForSegment(nextVideo, idx, isLastSegment, wasFirstSegment && isLastSegment);
         preloadStandbyIfReady();
         await waitForVideoEnd(nextVideo);
+        clearSubtitleSync();
       }
       if (turnId !== segmentState.turnId) return;
 
@@ -1422,28 +1375,28 @@ async function playVideoInSlot(video, slotIndex, url, prevVideo, seamless) {
       });
     }
     if (request !== state.playbackRequest) return false;
+    video.muted = state.muted;
     await video.play();
     if (typeof video.requestVideoFrameCallback === "function") {
-      await new Promise((resolve) => video.requestVideoFrameCallback(resolve));
+      await new Promise((resolve) => {
+        const timer = window.setTimeout(resolve, 200);
+        video.requestVideoFrameCallback(() => {
+          window.clearTimeout(timer);
+          resolve();
+        });
+      });
     } else {
       await new Promise((resolve) => requestAnimationFrame(resolve));
     }
     if (request !== state.playbackRequest) return false;
 
-    if (seamless && prevVideo) {
-      // 无缝切段：新槽位无过渡直接置顶覆盖旧槽位，下一帧再隐藏旧槽位
-      video.classList.add("instant", "front", "ready");
-      await new Promise((resolve) => requestAnimationFrame(resolve));
+    // 即时切换：新槽位直接置顶显示，同时隐藏底层待机视频和旧槽位，杜绝任何半透明重影
+    video.classList.add("front", "ready");
+    elements.avatarVideo.classList.add("underneath");
+    elements.avatarVideo.pause();
+    if (prevVideo && prevVideo !== video) {
       prevVideo.pause();
       prevVideo.classList.remove("ready", "front", "instant");
-      video.classList.remove("instant");
-    } else {
-      video.classList.remove("instant");
-      video.classList.add("front", "ready");
-      if (prevVideo && prevVideo !== video) {
-        prevVideo.pause();
-        prevVideo.classList.remove("ready", "front", "instant");
-      }
     }
     return true;
   } catch {
@@ -1456,14 +1409,23 @@ async function playVideoInSlot(video, slotIndex, url, prevVideo, seamless) {
 
 async function playRenderedVideo() {
   const urls = segmentState.lastTurnUrls.filter(Boolean);
-  if (!urls.length) {
-    if (!state.latestResultUrl) return;
-    urls.push(state.latestResultUrl);
+  const savedSentences = segmentState.lastTurnSentences.slice();
+  if (state.lipsyncEnabled && (urls.length || state.latestResultUrl)) {
+    if (!urls.length) urls.push(state.latestResultUrl);
+    beginSegmentTurn();
+    segmentState.lastTurnSentences = savedSentences;
+    urls.forEach((url, index) => {
+      enqueueSegment(url, index, index === urls.length - 1);
+    });
+    return;
   }
-  beginSegmentTurn();
-  urls.forEach((url, index) => {
-    enqueueSegment(url, index, index === urls.length - 1);
-  });
+  if (audioPlayer.hasRecordedTurn()) {
+    stopPureAudioSubtitleSync();
+    const ok = await audioPlayer.replay();
+    if (ok) {
+      startPureAudioSubtitleSync({ isReplay: true });
+    }
+  }
 }
 
 function textToPcm16(floatSamples, inputRate, outputRate = 16000) {
@@ -1506,6 +1468,29 @@ function pcmToBase64(pcm) {
 // ── 两个开关：数字人 / 免提 ───────────────────────────────
 // 都存在 localStorage，刷新后保持上次的选择。
 
+function applyMuteState() {
+  const muted = Boolean(state.muted);
+  for (const video of [elements.resultVideo, elements.resultVideoB]) {
+    if (video) video.muted = muted;
+  }
+  audioPlayer.setMuted(muted);
+  if (elements.muteButton) {
+    elements.muteButton.classList.toggle("is-muted", muted);
+    elements.muteButton.setAttribute("aria-pressed", String(muted));
+    elements.muteButton.setAttribute("aria-label", muted ? "取消静音" : "静音");
+    elements.muteButton.title = muted ? "已静音，点击恢复声音" : "点击静音";
+    const label = elements.muteButton.querySelector("span");
+    if (label) label.textContent = muted ? "已静音" : "声音";
+  }
+}
+
+function toggleMute() {
+  state.muted = !state.muted;
+  localStorage.setItem("ag.muted", state.muted ? "1" : "0");
+  applyMuteState();
+  showToast(state.muted ? "已静音。" : "已恢复声音。");
+}
+
 function applyLipsyncToggle() {
   const on = state.lipsyncEnabled;
   elements.lipsyncToggle.setAttribute("aria-pressed", String(on));
@@ -1528,176 +1513,13 @@ function toggleLipsync() {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ enabled: state.lipsyncEnabled }),
-  }).catch(() => {});
+  })
+    .then(() => refreshStatus())
+    .catch(() => {});
   showToast(state.lipsyncEnabled ? "数字人已开启。" : "已切到纯对话，响应会快很多。");
 }
 
-// ── 音色 ────────────────────────────────────────────────
-// OmniVoice 是克隆式 TTS：没有内置音色表，声音完全来自一段参考录音和
-// 这段录音的逐字文本。所以"换个嗓音"对用户来说就是传一段音频。
-// 切换不用重启：后端只是告诉旁挂服务换一个，下一句话就是新声音。
-let pendingVoiceFile = null;
-
-function renderVoices(payload) {
-  const voices = payload?.voices || [];
-  const active = payload?.active || "";
-  state.voices = voices;
-  state.activeVoice = active;
-
-  elements.voiceStatus.textContent = active || (voices.length ? "未选择" : "未设置");
-
-  if (!voices.length) {
-    const empty = document.createElement("p");
-    empty.className = "block-note";
-    empty.textContent = "还没有音色。传一段录音，她就用那个嗓音说话。";
-    elements.voiceList.replaceChildren(empty);
-    return;
-  }
-
-  elements.voiceList.replaceChildren(
-    ...voices.map((voice) => {
-      const row = document.createElement("div");
-      row.className = "voice-row" + (voice.name === active ? " active" : "");
-
-      const dot = document.createElement("span");
-      dot.className = "dot";
-
-      const grow = document.createElement("div");
-      grow.className = "grow";
-      const name = document.createElement("span");
-      name.className = "name";
-      name.textContent = voice.name;
-      const said = document.createElement("span");
-      said.className = "said";
-      said.textContent = voice.refText || "（没有逐字文本，克隆会不准）";
-      grow.append(name, said);
-
-      row.append(dot, grow);
-
-      if (voice.name !== active) {
-        const use = document.createElement("button");
-        use.type = "button";
-        use.textContent = "启用";
-        use.addEventListener("click", () => activateVoice(voice.name));
-        row.append(use);
-      }
-
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "remove";
-      remove.textContent = "删除";
-      remove.addEventListener("click", () => removeVoice(voice.name));
-      row.append(remove);
-
-      return row;
-    }),
-  );
-}
-
-async function loadVoices() {
-  try {
-    const response = await fetch("/api/voices");
-    if (response.ok) renderVoices(await response.json());
-  } catch {
-    /* 语音服务没起来时列表空着就行，别打扰 */
-  }
-}
-
-async function activateVoice(name) {
-  try {
-    const response = await fetch("/api/voice", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.detail || response.statusText);
-    renderVoices(payload);
-    showToast(`已换成「${name}」，下一句就是新声音。`);
-  } catch (error) {
-    showToast(`换音色失败：${error.message}`);
-  }
-}
-
-async function removeVoice(name) {
-  if (!window.confirm(`删掉音色「${name}」？参考录音会一起删除。`)) return;
-  try {
-    const response = await fetch(`/api/voice?name=${encodeURIComponent(name)}`, {
-      method: "DELETE",
-    });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.detail || response.statusText);
-    renderVoices(payload);
-    showToast(`「${name}」已删除。`);
-  } catch (error) {
-    showToast(`删除失败：${error.message}`);
-  }
-}
-
-function openVoiceEditor() {
-  pendingVoiceFile = null;
-  elements.voiceName.value = "";
-  elements.voiceRefText.value = "";
-  elements.voiceFile.value = "";
-  elements.voiceFileLabel.textContent = "选择参考音频";
-  elements.voiceProgress.style.width = "0%";
-  elements.voiceEditor.hidden = false;
-  elements.voiceName.focus();
-}
-
-function closeVoiceEditor() {
-  elements.voiceEditor.hidden = true;
-  pendingVoiceFile = null;
-}
-
-function submitVoice() {
-  const name = elements.voiceName.value.trim();
-  const refText = elements.voiceRefText.value.trim();
-  if (!name) return showToast("先给这个音色起个名字。");
-  if (!pendingVoiceFile) return showToast("还没有选参考音频。");
-  if (!refText) return showToast("得填上这段录音里说的原话，一个字都不能差。");
-
-  const query =
-    `/api/voice?name=${encodeURIComponent(name)}` +
-    `&filename=${encodeURIComponent(pendingVoiceFile.name)}` +
-    `&ref_text=${encodeURIComponent(refText)}`;
-
-  elements.saveVoice.disabled = true;
-  elements.voiceProgress.style.width = "2%";
-
-  const request = new XMLHttpRequest();
-  request.open("POST", query);
-  request.upload.addEventListener("progress", (event) => {
-    if (event.lengthComputable) {
-      elements.voiceProgress.style.width = `${Math.round((event.loaded / event.total) * 90)}%`;
-    }
-  });
-  request.addEventListener("load", () => {
-    elements.saveVoice.disabled = false;
-    elements.voiceProgress.style.width = "100%";
-    setTimeout(() => (elements.voiceProgress.style.width = "0%"), 600);
-    if (request.status >= 200 && request.status < 300) {
-      renderVoices(JSON.parse(request.responseText));
-      closeVoiceEditor();
-      showToast(`音色「${name}」已启用，下一句就是这个嗓音。`);
-    } else {
-      let detail = request.statusText;
-      try {
-        detail = JSON.parse(request.responseText).detail || detail;
-      } catch {
-        /* 不是 JSON 就用状态码文字 */
-      }
-      showToast(`上传失败：${detail}`, 5200);
-    }
-  });
-  request.addEventListener("error", () => {
-    elements.saveVoice.disabled = false;
-    elements.voiceProgress.style.width = "0%";
-    showToast("音频上传失败，检查一下本地服务。");
-  });
-  request.send(pendingVoiceFile);
-}
-
+// 音色克隆与好感度面板逻辑已分别拆至 voices-panel.js / affinity-panel.js
 elements.addVoice.addEventListener("click", openVoiceEditor);
 elements.cancelVoice.addEventListener("click", closeVoiceEditor);
 elements.saveVoice.addEventListener("click", submitVoice);
@@ -1711,64 +1533,6 @@ elements.voiceFile.addEventListener("change", (event) => {
     elements.voiceName.value = file.name.replace(/\.[^.]+$/, "").slice(0, 40);
   }
 });
-
-// ── 好感度 ──────────────────────────────────────────────
-// 进度条画当前阶段到下一阶段的进度。阶段门槛差距很大，如果把六个阶段均分
-// 到一条轨道里，初识期即使已经 55/60 也只会显示很短，看起来像没有增长。
-let bondLevelShown = null;
-
-function renderAffinity(data) {
-  if (!data || typeof data.level !== "number") return;
-  state.affinity = data;
-
-  const isMax = data.nextAt === null || data.nextAt === undefined;
-  const progress = isMax ? 1 : Math.max(0, Math.min(1, data.progress || 0));
-
-  elements.bond.hidden = false;
-  elements.bondFill.style.width = `${(progress * 100).toFixed(2)}%`;
-  elements.bondTrack.setAttribute("aria-valuenow", Math.round(progress * 100));
-  elements.bondTrack.setAttribute(
-    "aria-valuetext",
-    isMax ? `${data.levelName}，已满` : `${data.levelName}，距${data.nextName}还有${Math.ceil(data.nextAt - data.points)}分`,
-  );
-  elements.bondLevel.textContent = data.levelName || "";
-
-  elements.bondNotches.replaceChildren();
-
-  const bits = [`${data.turns} 轮`, `${data.days} 天`];
-  if (isMax) {
-    bits.push("已是最亲近的一档");
-  } else {
-    bits.push(`距「${data.nextName}」还差 ${Math.max(0, Math.ceil(data.nextAt - data.points))}`);
-    if (data.dailyCapReached) bits.push("今天的聊天成长已满，明天继续");
-  }
-  elements.bondMeta.innerHTML = bits.map((t) => `<em>${t}</em>`).join(" · ");
-
-  // 人设是会话开始时定格的，升级要下次打开才生效——说清楚，免得以为没用
-  if (typeof data.personaLevel === "number" && data.personaLevel < data.level) {
-    const hint = document.createElement("span");
-    hint.className = "pending";
-    hint.textContent = ` · 她还停在「${data.personaName}」，下次打开生效`;
-    elements.bondMeta.append(hint);
-  }
-
-  if (bondLevelShown !== null && data.level > bondLevelShown) {
-    elements.bond.classList.remove("levelled");
-    void elements.bond.offsetWidth;   // 重启动画
-    elements.bond.classList.add("levelled");
-    showToast(`好感度升到「${data.levelName}」了。`, 5000);
-  }
-  bondLevelShown = data.level;
-}
-
-async function refreshAffinity() {
-  try {
-    const response = await fetch("/api/affinity");
-    if (response.ok) renderAffinity(await response.json());
-  } catch {
-    /* 好感度拿不到就先不动，不值得打扰用户 */
-  }
-}
 
 function applyHandsFreeToggle() {
   const on = state.handsFree;
@@ -1935,7 +1699,7 @@ async function stopRecording({ expectReply = true } = {}) {
   state.inputContext = null;
   state.stoppingRecording = false;
 
-  setPresence("正在听懂你", "think");
+  setPresence("她正在想怎么回复你", "think");
   // Keep a deliberate 0.5s tail after the user's last sample so the recognizer
   // does not clip the final syllable. The remaining silence flushes server VAD.
   const totalSilenceMs = RECORDING_TAIL_PADDING_MS + SERVER_VAD_FLUSH_MS;
@@ -2046,38 +1810,29 @@ async function submitText() {
   setTurnLabel(`你说：“${text}”`, true);
   elements.messageInput.value = "";
   elements.messageInput.style.height = "auto";
-  setPresence("正在回应", "think");
+  setPresence("她正在想怎么回复你", "think");
 }
 
 function uploadAvatar(file) {
-  const imageMode = state.avatarDriver === "image";
-  const validMime = imageMode
-    ? ["image/jpeg", "image/png", "image/webp"].includes(file.type)
-    : ["video/mp4", "video/quicktime", "video/webm"].includes(file.type);
-  const validSuffix = imageMode
-    ? /\.(jpe?g|png|webp)$/i.test(file.name)
-    : /\.(mp4|mov|m4v|webm)$/i.test(file.name);
-  if (!validMime && !validSuffix) {
-    showToast(
-      imageMode
-        ? "图片驱动请选择 JPG、PNG 或 WebP 图片。"
-        : "视频驱动请选择 MP4、MOV、M4V 或 WebM 视频。",
-    );
+  const isImage =
+    ["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
+    /\.(jpe?g|png|webp)$/i.test(file.name);
+  const isVideo =
+    ["video/mp4", "video/quicktime", "video/webm"].includes(file.type) ||
+    /\.(mp4|mov|m4v|webm)$/i.test(file.name);
+  if (!isImage && !isVideo) {
+    showToast("请选择 MP4/MOV/WebM 视频，或 JPG/PNG/WebP 单张照片。");
     return;
   }
-  if (imageMode && file.size > 20 * 1024 * 1024) {
+  if (isImage && file.size > 20 * 1024 * 1024) {
     showToast("角色图片不能超过 20MB。");
     return;
   }
 
-  const previewUrl = URL.createObjectURL(file);
-  if (imageMode) {
-    elements.avatarVideo.pause();
-    elements.avatarVideo.classList.remove("ready");
-    elements.avatarPlaceholder.classList.add("hidden");
-  } else {
+  const previewUrl = isVideo ? URL.createObjectURL(file) : null;
+  if (previewUrl) {
     elements.avatarVideo.src = previewUrl;
-    freezeAvatarOnFirstFrame(previewUrl);
+    playIdleVideo(previewUrl);
   }
   elements.avatarName.textContent = file.name;
   elements.uploadProgress.style.width = "2%";
@@ -2093,19 +1848,26 @@ function uploadAvatar(file) {
     }
   });
   request.addEventListener("load", () => {
-    URL.revokeObjectURL(previewUrl);
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
     elements.uploadProgress.style.width = "100%";
     setTimeout(() => (elements.uploadProgress.style.width = "0%"), 600);
     if (request.status >= 200 && request.status < 300) {
       const payload = JSON.parse(request.responseText);
       state.avatarDriver = payload.driver;
       updateAvatarDriverMode();
+      if (payload.idleVideo) {
+        state.idleVideo = payload.idleVideo;
+        if (state.config) state.config.idleVideo = payload.idleVideo;
+        elements.idleVideoName.textContent = payload.idleVideo.name || file.name;
+      }
       setAvatar(payload.avatar);
+      restoreIdleAvatar();
       closeSettings();
       showToast(
-        payload.driver === "image"
-          ? "图片驱动的角色图片已更新，下一轮会使用它生成口型。"
-          : "视频驱动的角色视频已更新，下一轮会使用它生成口型。",
+        payload.isPhoto
+          ? "单张照片已设为角色影像与待机画面，说话时会自动生成口型、眨眼与微动。"
+          : "角色视频已更新，下一轮会使用它生成口型。",
+        4000,
       );
     } else {
       let detail = request.statusText;
@@ -2122,10 +1884,18 @@ function uploadAvatar(file) {
 }
 
 function uploadIdleVideo(file) {
-  const validMime = ["video/mp4", "video/quicktime", "video/webm"].includes(file.type);
-  const validSuffix = /\.(mp4|mov|m4v|webm)$/i.test(file.name);
-  if (!validMime && !validSuffix) {
-    showToast("待机视频请选择 MP4、MOV、M4V 或 WebM 文件。");
+  const isImage =
+    ["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
+    /\.(jpe?g|png|webp)$/i.test(file.name);
+  const isVideo =
+    ["video/mp4", "video/quicktime", "video/webm"].includes(file.type) ||
+    /\.(mp4|mov|m4v|webm)$/i.test(file.name);
+  if (!isImage && !isVideo) {
+    showToast("待机影像请选择 MP4/MOV/WebM 视频，或 JPG/PNG/WebP 图片。");
+    return;
+  }
+  if (isImage && file.size > 20 * 1024 * 1024) {
+    showToast("待机图片不能超过 20MB。");
     return;
   }
   if (file.size > 2 * 1024 * 1024 * 1024) {
@@ -2134,10 +1904,12 @@ function uploadIdleVideo(file) {
   }
 
   const previous = state.idleVideo;
-  const previewUrl = URL.createObjectURL(file);
+  const previewUrl = isVideo ? URL.createObjectURL(file) : null;
   elements.idleVideoName.textContent = file.name;
-  elements.avatarVideo.src = previewUrl;
-  playIdleVideo(previewUrl);
+  if (previewUrl) {
+    elements.avatarVideo.src = previewUrl;
+    playIdleVideo(previewUrl);
+  }
   elements.idleUploadProgress.style.width = "2%";
 
   const request = new XMLHttpRequest();
@@ -2152,14 +1924,16 @@ function uploadIdleVideo(file) {
     }
   });
   request.addEventListener("load", () => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
     elements.idleUploadProgress.style.width = "100%";
     setTimeout(() => (elements.idleUploadProgress.style.width = "0%"), 600);
     if (request.status >= 200 && request.status < 300) {
       const payload = JSON.parse(request.responseText);
       state.idleVideo = payload.idleVideo;
+      if (state.config) state.config.idleVideo = payload.idleVideo;
       restoreIdleAvatar();
       closeSettings();
-      showToast("待机视频已更新，空闲时会自动循环播放。");
+      showToast(isImage ? "待机图片已更新。" : "待机视频已更新，空闲时会自动循环播放。");
     } else {
       state.idleVideo = previous;
       restoreIdleAvatar();
@@ -2214,15 +1988,17 @@ async function initialize() {
     state.idleVideo = config.idleVideo || null;
     loadLlmProvider(config.llmProvider || null);
     loadSystemPrompt(config.systemPrompt || "");
+    if (config.characters) loadCharacters(config.characters);
     renderAffinity(config.affinity);
     restoreIdleAvatar();
   } catch (error) {
     showToast(`界面配置加载失败：${error.message}`);
     restoreIdleAvatar();
   }
-  // 套用上次记住的两个开关
+  // 套用上次记住的开关
   applyLipsyncToggle();
   applyHandsFreeToggle();
+  applyMuteState();
 
   connectSocket();
   setInterval(refreshStatus, 15000);
@@ -2382,6 +2158,7 @@ window.addEventListener("blur", () => {
 elements.historyToggle.addEventListener("click", () => elements.history.classList.toggle("open"));
 elements.lipsyncToggle.addEventListener("click", toggleLipsync);
 elements.handsFreeToggle.addEventListener("click", toggleHandsFree);
+elements.muteButton?.addEventListener("click", toggleMute);
 elements.settingsButton.addEventListener("click", openSettings);
 elements.settingsClose.addEventListener("click", closeSettings);
 elements.settingsScrim.addEventListener("click", closeSettings);
@@ -2449,6 +2226,10 @@ elements.systemPromptInput.addEventListener("input", () => {
     elements.systemPromptInput.value.trim() === state.systemPrompt ? "已同步" : "有未保存修改";
 });
 elements.saveSystemPrompt.addEventListener("click", saveSystemPrompt);
+elements.addCharacter?.addEventListener("click", startNewCharacter);
+elements.cancelNewCharacter?.addEventListener("click", () => {
+  loadCharacters(characterStore);
+});
 
 $$("[data-open-upload]").forEach((button) => button.addEventListener("click", openSettings));
 
@@ -2461,5 +2242,11 @@ window.addEventListener("resize", () => {
 });
 
 fitAssistantLine(elements.assistantText);
+
+window.addEventListener("pagehide", () => {
+  if (typeof navigator.sendBeacon === "function") {
+    navigator.sendBeacon("/api/client-bye");
+  }
+});
 
 initialize();

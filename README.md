@@ -39,13 +39,13 @@
 
 ## 二、项目用到的所有模型
 
-### 1. 本地离线模型（位于 `AI-Girlfriend-Models/`，磁盘合计约 **7.18 GB**）
+### 1. 本地离线模型（位于 `AI-Girlfriend-Models/`，磁盘合计约 **7.77 GB**）
 
 | 模块 | 模型名称 | 作用 | 运行设备 | 磁盘大小 | 显存占用（参考） |
 | :--- | :--- | :--- | :--- | ---: | ---: |
 | **声音克隆 (TTS)** | `omnivoice` | 文字转语音与音色克隆，内置多音字纠偏（`:8791`） | GPU | 3.04 GB | ~2.5 GB |
 | **数字人驱动 (Lipsync)** | `ditto-talkinghead` | Windows 原生口型、眨眼与头部微动（`:8383`） | GPU | 2.16 GB | ~4.5 GB（关开关自动释放） |
-| **语音识别 (STT)** | `whisper-large-v3-turbo` | 实时语音转文字，已针对简体中文口语优化（`:8766`） | GPU (fp16) | 1.51 GB | ~1.9 GB |
+| **语音识别 (STT)** | `paraformer-zh` + `ct-punc` | 阿里达摩院中文实时语音转文字与标点恢复（`:8766`） | GPU | 2.10 GB | ~2.0 GB |
 | **长期记忆向量 (Memory)** | `multilingual-e5-small` | 历史对话语义检索（`:8790`） | CPU | 470 MB | 0 |
 | **语音活动检测 (VAD)** | `silero-vad` | 检测开口与静音停顿断句（`:8766`） | CPU | 12 MB | 0 |
 
@@ -61,19 +61,19 @@
 ├── 一键启动-Ditto原生数字人.cmd      # 唯一启动入口（双击运行）
 ├── launch-ditto.ps1                  # 启动编排脚本（管理 5 个本地服务端口与退出清理）
 ├── README.md                         # 本说明文档
-├── AI-Girlfriend-Models/             # 所有本地离线 AI 模型权重（7.18 GB）
+├── AI-Girlfriend-Models/             # 所有本地离线 AI 模型权重（7.77 GB）
 │   ├── lipsync/ditto-talkinghead/    # Ditto 数字人模型权重与配置
 │   ├── tts/omnivoice/                # OmniVoice 声音克隆模型
-│   ├── stt/whisper-large-v3-turbo/   # Whisper 语音识别模型
+│   ├── stt/paraformer-zh/            # 阿里 Paraformer-zh 中文语音识别模型
+│   ├── stt/ct-punc/                  # 阿里 CT-Punc 标点恢复模型
 │   ├── memory/multilingual-e5-small/ # 长期记忆向量嵌入模型
 │   └── vad/silero-vad/               # Silero VAD 语音断句模型
-├── runtime/                          # 便携式运行环境（免安装）
-│   ├── python311/                    # 内置 Python 3.11 解释器
+├── runtime/                          # 便携式运行环境（免安装，含全部 Python 依赖）
+│   ├── python311/                    # 内置 Python 3.11 解释器及主依赖（PyTorch CUDA、FunASR 等）
+│   ├── ditto-overlay/                # Ditto 专用依赖覆盖层（onnxruntime-gpu、mediapipe 等）
+│   ├── omni-overlay/                 # OmniVoice 专用依赖覆盖层
 │   └── ffmpeg/                       # 内置 FFmpeg（音视频转码与合成）
-└── app/                              # 核心程序代码、依赖与运行数据
-    ├── .venv/                        # 主 Python 依赖环境（PyTorch CUDA 等）
-    ├── .venv-ditto-overlay/          # Ditto 专用依赖覆盖层（onnxruntime-gpu、mediapipe 等）
-    ├── .venv-omni-overlay/           # OmniVoice 专用依赖覆盖层
+└── app/                              # 纯程序代码与运行数据（不含依赖环境）
     ├── config/                       # 【配置目录】人设、外貌档案与管线参数
     │   ├── characters.json           # 角色人设与说话风格提示词
     │   ├── characters.json.bak-*     # 历史人设备份文件
@@ -101,7 +101,7 @@
     ├── omnivoice/                    # 【声音克隆服务 :8791】
     │   ├── server.py                 # 启动预热、流式合成与多音字替换
     │   └── polyphone_rules.json      # 多音字发音纠偏词典（热重载，改完即生效）
-    ├── speech-to-speech/             # 【实时语音管线 :8766】VAD + Whisper + 流式标点切句
+    ├── speech-to-speech/             # 【实时语音管线 :8766】VAD + Paraformer-zh + 流式标点切句
     ├── ui/                           # 【Web UI 服务 :7860】
     │   ├── server.py                 # 前端接口、情境图压缩上传、自动外貌识别、临时媒体滚动清理
     │   ├── affinity.py               # 好感度等级计算
@@ -146,7 +146,7 @@
 | 端口 | 服务 | 作用 |
 | :--- | :--- | :--- |
 | `7860` | Web UI 网关 | 浏览器交互界面、情境图处理与媒体服务 |
-| `8766` | Realtime 语音管线 | Silero VAD + Whisper STT + 标点流式调度 |
+| `8766` | Realtime 语音管线 | Silero VAD + Paraformer-zh STT + 标点流式调度 |
 | `8790` | DSH Bridge | 大模型转发、长期记忆、时间天气与多模态视觉理解 |
 | `8791` | OmniVoice | 本地声音克隆 TTS 服务 |
 | `8383` | Ditto 数字人引擎 | Windows 原生对口型渲染与显存按需加载/卸载 |

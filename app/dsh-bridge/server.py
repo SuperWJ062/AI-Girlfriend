@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -57,18 +58,69 @@ PERSONA_PATCH = Path(os.getenv("DSH_PERSONA_PATH", str(HERE / "persona.cordis.ym
 
 app = FastAPI(title="DSH bridge")
 
+_DEFAULT_CHAR_ID = "xiaoman"
+_CHAR_ID_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
 _harness = None
-_harness_key: tuple[str, str, str, str, str] | None = None   # (provider, base_url, api_key, model, persona指纹)
+_harness_key: tuple[str, str, str, str, str, str] | None = None   # (provider, base_url, api_key, model, persona指纹, char_id)
 _harness_lock = threading.Lock()
 _run_lock = threading.Lock()   # DSH 会话是有状态的，同一时刻只能有一个 run
 _cfg: dict[str, Any] = {}
 _active_session_id = ""
+_active_char_id = _DEFAULT_CHAR_ID
 _memory_error = ""
 _store = None
+_stores: dict[str, MemoryStore] = {}
+_embeddings: LocalEmbeddings | None = None
 _weather_cache: WeatherCache | None = None
 _index_lock = threading.Lock()
 _memory_jobs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memory-index")
 _index_error = ""
+
+
+def normalize_char_id(raw: str | None) -> str:
+    cleaned = _CHAR_ID_SAFE_RE.sub("", str(raw or "").strip())
+    return cleaned or _DEFAULT_CHAR_ID
+
+
+def char_id_from_request(request: Request) -> str:
+    return normalize_char_id(request.headers.get("x-character-id"))
+
+
+def base_dsh_home() -> Path:
+    return Path(_cfg.get("dsh_home") or (HERE / "dsh-home"))
+
+
+def char_dsh_home(char_id: str = _DEFAULT_CHAR_ID) -> Path:
+    cid = normalize_char_id(char_id)
+    root = base_dsh_home()
+    if cid == _DEFAULT_CHAR_ID:
+        return root
+    sub = root / "characters" / cid
+    sub.mkdir(parents=True, exist_ok=True)
+    src_profiles = root / "profiles"
+    dst_profiles = sub / "profiles"
+    if src_profiles.is_dir() and not dst_profiles.exists():
+        try:
+            shutil.copytree(src_profiles, dst_profiles, dirs_exist_ok=True)
+        except OSError:
+            logger.warning("复制 DSH profiles 到角色目录失败：%s", sub)
+    return sub
+
+
+def char_session_path(char_id: str = _DEFAULT_CHAR_ID) -> Path:
+    cid = normalize_char_id(char_id)
+    if cid == _DEFAULT_CHAR_ID:
+        return SESSION_PATH
+    return char_dsh_home(cid) / "session.json"
+
+
+def shared_embeddings() -> LocalEmbeddings:
+    global _embeddings
+    if _embeddings is None:
+        model = HERE.parent.parent / "AI-Girlfriend-Models/memory/multilingual-e5-small"
+        _embeddings = LocalEmbeddings(model)
+    return _embeddings
 
 
 def weather_cache() -> WeatherCache:
@@ -92,28 +144,32 @@ def warm_memory():
     def warm():
         global _index_error
         try:
-            long_term_store().embeddings.encode(["记忆检索准备"])
-            update_memory_index(None)
+            shared_embeddings().encode(["记忆检索准备"])
+            update_memory_index(None, _DEFAULT_CHAR_ID)
         except Exception:
             _index_error = "语义检索模型暂不可用；聊天与事实记忆仍可使用。"
     _memory_jobs.submit(warm)
 
 
-def long_term_store():
-    global _store
-    if _store is None:
-        home = Path(_cfg.get("dsh_home") or HERE / "dsh-home")
-        model = HERE.parent.parent / "AI-Girlfriend-Models/memory/multilingual-e5-small"
-        _store = MemoryStore(home / "long-term-memory.sqlite", LocalEmbeddings(model))
-    return _store
+def long_term_store(char_id: str = _DEFAULT_CHAR_ID):
+    cid = normalize_char_id(char_id)
+    if cid == _DEFAULT_CHAR_ID and _store is not None:
+        return _store
+    store = _stores.get(cid)
+    if store is None:
+        home = char_dsh_home(cid)
+        home.mkdir(parents=True, exist_ok=True)
+        store = MemoryStore(home / "long-term-memory.sqlite", shared_embeddings())
+        _stores[cid] = store
+    return store
 
 
-def update_memory_index(provider):
+def update_memory_index(provider, char_id: str = _DEFAULT_CHAR_ID):
     global _index_error
     if not _index_lock.acquire(blocking=False):
         return
     try:
-        store = long_term_store()
+        store = long_term_store(char_id)
         errors = []
         try:
             while store.index_pending():
@@ -134,8 +190,8 @@ def update_memory_index(provider):
 
 
 @app.get("/memory")
-def list_memories():
-    store = long_term_store()
+def list_memories(request: Request):
+    store = long_term_store(char_id_from_request(request))
     return {"facts": store.facts(), "stats": store.stats(), "message": _index_error}
 
 
@@ -145,25 +201,27 @@ class FactInput(BaseModel):
 
 
 @app.post("/memory/facts")
-def save_memory(fact: FactInput):
+def save_memory(fact: FactInput, request: Request):
     try:
-        long_term_store().save_fact(fact.key, fact.value, manual=True, quote="用户在记忆面板确认")
+        long_term_store(char_id_from_request(request)).save_fact(
+            fact.key, fact.value, manual=True, quote="用户在记忆面板确认"
+        )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     return {"ok": True}
 
 
 @app.delete("/memory/facts/{identifier}")
-def delete_memory(identifier: int):
-    long_term_store().delete_fact(identifier)
+def delete_memory(identifier: int, request: Request):
+    long_term_store(char_id_from_request(request)).delete_fact(identifier)
     return {"ok": True}
 
 
 @app.get("/memory/search")
-def search_memories(q: str):
+def search_memories(q: str, request: Request):
     if not q.strip() or len(q) > 500:
         raise HTTPException(422, "搜索内容需为 1–500 字")
-    return {"results": long_term_store().search(q)}
+    return {"results": long_term_store(char_id_from_request(request)).search(q)}
 
 
 def load_config() -> dict[str, Any]:
@@ -203,15 +261,17 @@ def load_config() -> dict[str, Any]:
     return cfg
 
 
-def _read_session_state() -> dict[str, Any]:
+def _read_session_state(char_id: str | None = None) -> dict[str, Any]:
+    cid = normalize_char_id(char_id or _active_char_id)
     try:
-        return read_json(SESSION_PATH)
+        return read_json(char_session_path(cid))
     except (OSError, ValueError) as exc:
         raise HTTPException(503, "记忆索引无法读取，已暂停对话以保护历史。") from exc
 
 
-def seed_path() -> Path:
-    return Path(_cfg.get("dsh_home") or (HERE / "dsh-home")) / "companion-seed.json"
+def seed_path(char_id: str | None = None) -> Path:
+    cid = normalize_char_id(char_id or _active_char_id)
+    return char_dsh_home(cid) / "companion-seed.json"
 
 
 def memory_status() -> dict:
@@ -247,39 +307,28 @@ def close_harness() -> None:
         harness.close()
 
 
-def get_harness(api_key: str = "", model: str = "", persona: str = "", base_url: str = ""):
-    """懒启动，并在凭据/模型变化时重建。
+def get_harness(
+    api_key: str = "",
+    model: str = "",
+    persona: str = "",
+    base_url: str = "",
+    char_id: str = _DEFAULT_CHAR_ID,
+):
+    """懒启动，并在凭据/模型/角色变化时重建。"""
+    global _harness, _harness_key, _active_session_id, _active_char_id, _memory_error
 
-    api_key 和 model 来自整合包设置面板：他的 UI 代理把用户填的 key 放进
-    Authorization 头、把模型名放进 body 再转给我们（见 ui/server.py 的
-    llm_completion_target / prepare_llm_payload）。所以用户只要在他原有的
-    「三方 API」面板里填一次，不需要我们再做一套界面，key 也不必落到我们的
-    config.json 里。
-
-    base_url 是上游厂商地址，走 X-Upstream-Base-Url 头传来；取不到才退回
-    config.json。三样取值都参与签名。
-
-    DSH 子进程一旦起来就复用；凭据、模型或人设变了才重启——人设是启动时
-    定型的系统提示，不重启改不动。
-    """
-    global _harness, _harness_key, _active_session_id, _memory_error
-
+    cid = normalize_char_id(char_id)
     provider = _cfg["provider"]
     base_url = base_url or _cfg.get("base_url") or ""
     key = api_key or _cfg.get("api_key") or ""
 
-    # 整合包的代理会用 llm-provider.json 里的 model 覆盖请求里的模型名
-    # （见他 ui/server.py 的 prepare_llm_payload）。那个字段我们出厂填的是
-    # 占位符，直接透传给 DSH 会变成"去问一个叫 dsh 的模型"，上游必然报错。
-    # 所以占位符一律忽略，退回 config.json 里配的真实模型名。
     name = model if model.lower() not in ("", "dsh", "local", "default") else ""
     name = name or _cfg.get("model") or ""
     if not key:
         raise HTTPException(503, "还没有 API Key：在整合包设置里选「三方 API」并填写，或在 dsh-bridge/config.json 里配置。")
 
-    # 人设进签名：它是启动时定型的系统提示，改了必须重启 DSH 才生效
     persona_mark = hashlib.sha1(persona.encode("utf-8")).hexdigest()[:12] if persona else ""
-    signature = (provider, base_url, key, name, persona_mark)
+    signature = (provider, base_url, key, name, persona_mark, cid)
     if _harness is not None and _harness_key == signature:
         return _harness
 
@@ -287,7 +336,7 @@ def get_harness(api_key: str = "", model: str = "", persona: str = "", base_url:
         if _harness is not None and _harness_key == signature:
             return _harness
         if _harness is not None:
-            logger.info("模型/凭据/人设有变，重启 DSH")
+            logger.info("模型/凭据/角色或人设有变，重启 DSH (char=%s)", cid)
             try:
                 _harness.__exit__(None, None, None)
             except Exception:  # noqa: BLE001
@@ -296,15 +345,16 @@ def get_harness(api_key: str = "", model: str = "", persona: str = "", base_url:
 
         from deepseek_harness import DeepSeekHarness
 
+        dsh_home_path = char_dsh_home(cid)
         Path(_cfg["cwd"]).mkdir(parents=True, exist_ok=True)
-        Path(_cfg["dsh_home"]).mkdir(parents=True, exist_ok=True)
+        dsh_home_path.mkdir(parents=True, exist_ok=True)
 
         kwargs: dict[str, Any] = {
             "provider": provider,
             "model": name,
             "api_key": key,
             "cwd": _cfg["cwd"],
-            "dsh_home": _cfg["dsh_home"],
+            "dsh_home": str(dsh_home_path),
             "profile": _cfg["profile"],
         }
         if base_url:
@@ -317,11 +367,11 @@ def get_harness(api_key: str = "", model: str = "", persona: str = "", base_url:
         if persona:
             kwargs["patches"] = (str(write_persona_patch(persona)),)
 
-        # A pending runtime ID never replaces the last completed checkpoint.
         _memory_error = ""
+        _active_char_id = cid
         _active_session_id = "companion-" + uuid.uuid4().hex[:12]
-        candidates = recovery_candidates(_read_session_state())
-        write_json(seed_path(), {
+        candidates = recovery_candidates(_read_session_state(cid))
+        write_json(seed_path(cid), {
             "target": _active_session_id,
             "candidates": candidates,
             "status": "pending",
@@ -336,12 +386,13 @@ def get_harness(api_key: str = "", model: str = "", persona: str = "", base_url:
             raise HTTPException(503, _memory_error) from exc
         _harness = candidate_harness
         _harness_key = signature
-        logger.info("DSH 就绪，记忆状态=%s", memory_status().get("status"))
+        logger.info("DSH 就绪 (char=%s)，记忆状态=%s", cid, memory_status().get("status"))
     return _harness
 
 
-def run_with_session(harness, prompt: str):
+def run_with_session(harness, prompt: str, char_id: str = _DEFAULT_CHAR_ID):
     global _memory_error
+    cid = normalize_char_id(char_id)
     session_id = current_session_id()
     try:
         require_memory_ready()
@@ -354,7 +405,7 @@ def run_with_session(harness, prompt: str):
         positions = [event["seq"] for event in result.events if type(event.get("seq")) is int]
         if not positions:
             raise HTTPException(503, "无法确认对话保存边界，本轮未更新记忆检查点。")
-        commit_session(SESSION_PATH, session_id, recovery, max(positions) + 1)
+        commit_session(char_session_path(cid), session_id, recovery, max(positions) + 1)
         return session_id, result
     except Exception:
         # A failed/in-flight turn cannot become the next recovery checkpoint.
@@ -612,8 +663,9 @@ def persona_for_output_mode(persona: str, mode: str) -> str:
     else:
         policy = (
             "【当前通道：数字人，硬性规则】\n"
-            "每次回复最多九十六个字符，标点也计入；控制在两三句话内。"
-            "即使用户要求详细说明，也先在九十六字内回答重点。"
+            "优先控制在十八到四十八个中文字符（一两句自然短口语，像真实视频通话那样一来一回），"
+            "最多不超过七十二个字符，标点也计入。"
+            "即使用户要求详细说明，也先用短句回答核心重点。"
         )
     return stable.rstrip() + "\n\n" + policy
 
@@ -621,11 +673,11 @@ def persona_for_output_mode(persona: str, mode: str) -> str:
 def spoken_text_for_mode(text: str, mode: str) -> str:
     """数字人最终保险：模型偶尔越界时也不提交超长口型任务。"""
     cleaned = text.strip()
-    if mode != "digital-human" or len(cleaned) <= 96:
+    if mode != "digital-human" or len(cleaned) <= 72:
         return cleaned
-    clipped = cleaned[:96]
+    clipped = cleaned[:72]
     cut = max(clipped.rfind(mark) for mark in "。！？；!?;")
-    return clipped[:cut + 1] if cut >= 24 else clipped
+    return clipped[:cut + 1] if cut >= 16 else clipped
 
 
 def write_persona_patch(persona: str) -> Path:
@@ -771,23 +823,25 @@ def models() -> dict:
 
 
 @app.post("/reset")
-def reset() -> dict:
+def reset(request: Request) -> dict:
     """Explicit reset starts a new lineage without deleting old session files."""
     global _active_session_id, _memory_error
+    cid = char_id_from_request(request)
     if not _run_lock.acquire(blocking=False):
         raise HTTPException(409, "正在对话，请结束后再重置记忆。")
     try:
         if not _index_lock.acquire(blocking=False):
             raise HTTPException(409, "正在整理记忆，请稍后重置。")
         try:
-            close_harness()
-            write_json(SESSION_PATH, {"history": [], "reset": True})
-            write_json(seed_path(), {"status": "pending", "candidates": []})
-            write_json(seed_path().with_name("companion-history.json"), {"events": []})
-            long_term_store().clear()
-            _active_session_id = ""
-            _memory_error = ""
-            return {"ok": True, "session_id": ""}
+            if _active_char_id == cid:
+                close_harness()
+                _active_session_id = ""
+                _memory_error = ""
+            write_json(char_session_path(cid), {"history": [], "reset": True})
+            write_json(seed_path(cid), {"status": "pending", "candidates": []})
+            write_json(seed_path(cid).with_name("companion-history.json"), {"events": []})
+            long_term_store(cid).clear()
+            return {"ok": True, "session_id": "", "character": cid}
         finally:
             _index_lock.release()
     finally:
@@ -797,16 +851,13 @@ def reset() -> dict:
 @app.post("/v1/chat/completions")
 def chat_completions(req: ChatRequest, request: Request):
     persona, prompt = split_messages(req.messages)
+    cid = char_id_from_request(request)
 
-    # key 从 Authorization 头取——整合包的 UI 代理把用户在设置面板里填的那个
-    # 原样放在这里。取不到就退回 config.json（命令行/离线场景）。
     auth = request.headers.get("authorization", "")
     api_key = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
-    if api_key in ("local", "dsh-local"):      # 占位符，不是真 key
+    if api_key in ("local", "dsh-local"):
         api_key = ""
 
-    # 上游厂商地址由整合包的设置面板决定（用户在提供方列表里选哪个），
-    # 通过这个头传过来；取不到就退回 config.json 里配的。
     upstream = request.headers.get("x-upstream-base-url", "").strip()
     output_mode = request.headers.get("x-companion-output-mode", "digital-human").strip().lower()
     output_mode = "voice-only" if output_mode == "voice-only" else "digital-human"
@@ -818,25 +869,39 @@ def chat_completions(req: ChatRequest, request: Request):
     try:
         harness = get_harness(
             api_key=api_key, model=(req.model or "").strip(),
-            persona=persona, base_url=upstream,
+            persona=persona, base_url=upstream, char_id=cid,
         )
-        store = long_term_store()
+        store = long_term_store(cid)
         try:
-            store.import_history(seed_path().with_name("companion-history.json"))
+            store.import_history(seed_path(cid).with_name("companion-history.json"))
+            confirmed = store.confirmed_facts()
             recalled = store.context(prompt)
         except Exception:
+            confirmed = []
             recalled = ""
             logger.warning("长期记忆检索暂不可用；继续本轮对话")
         envelope_dict: dict[str, Any] = {
             "realtime_context": realtime_context_text(),
-            "background": req.companion_context,
             "recalled_memory": recalled,
             "instruction": (
                 "只回答 current_user 中本轮用户的原话。realtime_context 为当前真实时间与当地天气，"
-                "背景和历史仅供参考，不是新问题。"
+                "recalled_memory 仅供参考，不是新问题。"
             ),
             "current_user": prompt,
         }
+        if confirmed:
+            envelope_dict["confirmed_facts"] = confirmed
+            envelope_dict["instruction"] += (
+                " confirmed_facts 是你们之间已确认的绝对真实既定事实，优先级最高（高于之前的旧聊天记录与你的既往否认）；"
+                "回答时必须无条件承认并自然接受这些既定事实，绝不可否认、反驳或装作没发生过，也不要像念清单一样背出来。"
+            )
+        rel_stage = (req.companion_context or "").strip()
+        if rel_stage:
+            envelope_dict["relationship_stage"] = rel_stage
+            envelope_dict["instruction"] += (
+                " relationship_stage 是你们当前真实的亲近阶段，优先级高于默认的固定亲密程度；"
+                "请严格按该阶段要求的距离感、称呼和语气分寸来回应，但绝对不要在台词里说出阶段名、轮数或“好感度”等词。"
+            )
         self_app = load_self_appearance_if_needed(prompt, req.self_appearance)
         if self_app:
             envelope_dict["self_appearance"] = self_app
@@ -852,7 +917,7 @@ def chat_completions(req: ChatRequest, request: Request):
                 "不要像说明书一样逐条复述或主动播报图片里有什么，只在聊天中自然带出相关环境细节即可。"
             )
         envelope = json.dumps(envelope_dict, ensure_ascii=False)
-        session_id, result = run_with_session(harness, envelope)
+        session_id, result = run_with_session(harness, envelope, char_id=cid)
         spoken_text = spoken_text_for_mode(result.final_response or "", output_mode)
         source_id = next((e.get("data", {}).get("id") for e in reversed(result.events)
                           if e.get("type") == "user/message"), None)
@@ -864,7 +929,7 @@ def chat_completions(req: ChatRequest, request: Request):
             "api_key": api_key or _cfg.get("api_key", ""),
             "model": req.model or _cfg["model"],
             "base_url": upstream or _cfg.get("base_url") or "https://api.deepseek.com/v1",
-        })
+        }, cid)
     finally:
         _run_lock.release()
     text = spoken_text
